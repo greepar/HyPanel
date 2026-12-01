@@ -45,3 +45,5 @@ journalctl -u hypanel-server -n 100 --no-pager
     -H "Authorization: Bearer $HYPANEL_ADMIN_TOKEN" -H "Content-Type: application/json" \
     -d '{"username":"rescue","password":"<新密码>","role":"Admin","enabled":true}'
   ```
+
+- **提示“登录失败次数过多”**：同一个 IP 对同一个账户连续输错 5 次密码，或 15 分钟内一共输错 20 次（包括安装令牌和通行密钥），这个 IP 会被锁定 15 分钟。只锁发起尝试的 IP，其他地方照常能登录；输对一次会清掉这个账户的失败次数。急着解锁可以重启面板，计数只保存在内存里。面板放在反向代理后面时，需要代理在本机并传 `X-Forwarded-For`，否则所有人会被当成同一个 IP。每次登录尝试（成功、失败、被锁定）都记在「设置 → 登录日志」里，可以看到用户名、IP、登录方式和浏览器，保留最近 1000 条。

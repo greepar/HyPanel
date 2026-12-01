@@ -1,4 +1,4 @@
-import type { ServiceLogPage, BackendDefinition, Backup, BackupValidation, Certificate, CertificateRequest, GlobalSettings, HealthSummary, Node, NodeIdentity, PublicEndpoint, ServerUpdate, Service, ServiceDiagnostic, Usage, User, UserGroup, PreviousUsage } from './domain'
+import type { ServiceLogPage, BackendDefinition, Backup, BackupValidation, Certificate, CertificateRequest, GlobalSettings, HealthSummary, Node, NodeIdentity, PublicEndpoint, ServerUpdate, Service, ServiceDiagnostic, Usage, User, UserGroup, PreviousUsage, WebhookList, Webhook, WebhookSave, WebhookDelivery, LoginEvent } from './domain'
 
 
 export type InstallPlatform = 'unix' | 'powershell' | 'docker'
@@ -53,6 +53,7 @@ export class ApiClient {
   setNodeCity = (nodeId: string, city: string | null) => this.request<void>(`/api/admin/v1/nodes/${nodeId}/city`, { method: 'PUT', body: JSON.stringify({ city }) })
   renameNode = (nodeId: string, displayName: string) => this.request<void>(`/api/admin/v1/nodes/${nodeId}/name`, { method: 'PUT', body: JSON.stringify({ displayName }) })
   setNodeTrafficResetDay = (nodeId: string, day: number | null) => this.request<void>(`/api/admin/v1/nodes/${nodeId}/traffic-reset-day`, { method: 'PUT', body: JSON.stringify({ day }) })
+  setNodeTrafficLimit = (nodeId: string, limitBytes: number | null, billing: 'Both' | 'Outbound') => this.request<void>(`/api/admin/v1/nodes/${nodeId}/traffic-limit`, { method: 'PUT', body: JSON.stringify({ limitBytes, billing }) })
   resetNodeTraffic = (nodeId: string) => this.request<void>(`/api/admin/v1/nodes/${nodeId}/traffic-reset`, { method: 'POST' })
   services = (nodeId: string, signal?: AbortSignal) => this.request<Service[]>(`/api/admin/v1/nodes/${nodeId}/services`, { signal })
   endpoint = (nodeId: string, serviceId: string) => this.request<PublicEndpoint | undefined>(`/api/admin/v1/nodes/${nodeId}/services/${serviceId}/public-endpoint`)
@@ -108,6 +109,12 @@ export class ApiClient {
   }
   generateBackendDefaults = (backendType: string, nodeId?: string) => this.request<{ backendType: string; values: Record<string, string> }>(`/api/admin/v1/backends/${encodeURIComponent(backendType)}/defaults${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''}`, { method: 'POST' })
   updateSettings = (value: Pick<GlobalSettings, 'agentUpdateDefaultPolicy' | 'backendUpdateDefaultPolicy' | 'githubMirrorBaseUrl' | 'panelUrl'>) => this.request('/api/admin/v1/settings', { method: 'PUT', body: JSON.stringify(value) })
+  loginEvents = (limit: number, failures: boolean) => this.request<LoginEvent[]>(`/api/admin/v1/login-events?limit=${limit}&failures=${failures}`)
+  webhooks = () => this.request<WebhookList>('/api/admin/v1/webhooks')
+  createWebhook = (value: WebhookSave) => this.request<Webhook>('/api/admin/v1/webhooks', { method: 'POST', body: JSON.stringify(value) })
+  updateWebhook = (id: string, value: WebhookSave) => this.request<Webhook>(`/api/admin/v1/webhooks/${id}`, { method: 'PUT', body: JSON.stringify(value) })
+  deleteWebhook = (id: string) => this.request<void>(`/api/admin/v1/webhooks/${id}`, { method: 'DELETE' })
+  testWebhook = (id: string) => this.request<WebhookDelivery>(`/api/admin/v1/webhooks/${id}/test`, { method: 'POST' })
   certificates = () => this.request<Certificate[]>('/api/admin/v1/certificates')
   createCertificate = (value: CertificateRequest) => this.request<Certificate>('/api/admin/v1/certificates', { method: 'POST', body: JSON.stringify(value) })
   replaceCertificate = (id: string, value: CertificateRequest) => this.request<Certificate>(`/api/admin/v1/certificates/${id}`, { method: 'PUT', body: JSON.stringify(value) })

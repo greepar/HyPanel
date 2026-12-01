@@ -4,7 +4,7 @@ namespace HyPanel.Server.Persistence;
 
 internal sealed class SqliteMigrationRunner(SqliteConnectionFactory connectionFactory, TimeProvider timeProvider)
 {
-    public const long CurrentSchemaVersion = 37;
+    public const long CurrentSchemaVersion = 40;
     private const long InitialSchemaVersion = 1;
     private const long CommandExpirySchemaVersion = 2;
     private const long ServiceInstancesSchemaVersion = 3;
@@ -768,6 +768,71 @@ internal sealed class SqliteMigrationRunner(SqliteConnectionFactory connectionFa
                 ALTER TABLE agents ADD COLUMN region TEXT NULL;
                 ALTER TABLE nodes ADD COLUMN city_override TEXT NULL;
                 INSERT INTO schema_migrations (version, applied_at_utc) VALUES (37, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+                """, cancellationToken);
+        }
+
+        if (!await IsAppliedAsync(connection, transaction, 38, cancellationToken))
+        {
+            // A monthly traffic cap for the node: once the billed traffic (proxy traffic, doubled when the provider
+            // bills both directions) reaches it, every service on the node stops until the counter resets.
+            // traffic_suspended remembers the last decision so a change bumps the desired revision only once.
+            await ExecuteAsync(connection, transaction, """
+                ALTER TABLE nodes ADD COLUMN traffic_limit_bytes INTEGER NULL CHECK (traffic_limit_bytes > 0);
+                ALTER TABLE nodes ADD COLUMN traffic_billing TEXT NOT NULL DEFAULT 'Both' CHECK (traffic_billing IN ('Both','Outbound'));
+                ALTER TABLE nodes ADD COLUMN traffic_suspended INTEGER NOT NULL DEFAULT 0;
+                INSERT INTO schema_migrations (version, applied_at_utc) VALUES (38, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+                """, cancellationToken);
+        }
+
+        if (!await IsAppliedAsync(connection, transaction, 39, cancellationToken))
+        {
+            // Webhooks that notification events are posted to: a URL and a body template with {{placeholders}}.
+            // The URL and the admin's extra request headers are encrypted like other secrets: chat-bot URLs carry
+            // their token and headers carry Authorization. Deliveries keep the latest attempts.
+            await ExecuteAsync(connection, transaction, """
+                CREATE TABLE webhooks (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    body_template TEXT NOT NULL,
+                    events_json TEXT NULL,
+                    enabled INTEGER NOT NULL,
+                    url_nonce BLOB NOT NULL, url_ciphertext BLOB NOT NULL, url_tag BLOB NOT NULL,
+                    headers_nonce BLOB NULL, headers_ciphertext BLOB NULL, headers_tag BLOB NULL,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE webhook_deliveries (
+                    id TEXT PRIMARY KEY,
+                    webhook_id TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    success INTEGER NOT NULL,
+                    status_code INTEGER NULL,
+                    error TEXT NULL,
+                    attempted_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX ix_webhook_deliveries_attempted ON webhook_deliveries (attempted_at_utc);
+                INSERT INTO schema_migrations (version, applied_at_utc) VALUES (39, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+                """, cancellationToken);
+        }
+
+        if (!await IsAppliedAsync(connection, transaction, 40, cancellationToken))
+        {
+            // Every sign-in attempt (password, passkey, setup token) with its result, for the settings page.
+            // username is what was typed, so failed attempts on accounts that do not exist show up too.
+            await ExecuteAsync(connection, transaction, """
+                CREATE TABLE login_events (
+                    id TEXT PRIMARY KEY,
+                    occurred_at_utc TEXT NOT NULL,
+                    username TEXT NULL,
+                    method TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    ip_address TEXT NOT NULL,
+                    user_agent TEXT NULL
+                );
+                CREATE INDEX ix_login_events_occurred ON login_events (occurred_at_utc);
+                INSERT INTO schema_migrations (version, applied_at_utc) VALUES (40, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
                 """, cancellationToken);
         }
 

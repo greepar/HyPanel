@@ -92,6 +92,25 @@ internal static class PasskeyEndpoints
             : Results.StatusCode(StatusCodes.Status429TooManyRequests);
 
     private static async Task<IResult> LoginAsync(HttpRequest request, PasskeyLoginRequest body,
+        SqliteServerRepository repository, WebAuthn webAuthn, LoginThrottle throttle, TimeProvider time,
+        CancellationToken ct)
+    {
+        // A passkey cannot be guessed, but failures still count against the address so it cannot probe forever.
+        var address = UserEndpoints.ClientAddress(request.HttpContext);
+        if (throttle.RetryAfter(address, null) is { } wait)
+        {
+            await UserEndpoints.RecordLoginAsync(request.HttpContext, repository, time, null, LoginMethods.Passkey, LoginResults.Locked, ct);
+            return UserEndpoints.LockedOut(request.HttpContext, wait);
+        }
+        var (result, user) = await VerifyAsync(request, body, repository, webAuthn, time, ct);
+        await UserEndpoints.RecordLoginAsync(request.HttpContext, repository, time, user?.Username, LoginMethods.Passkey,
+            result is null ? LoginResults.Failed : LoginResults.Success, ct);
+        if (result is null) return UserEndpoints.SignInFailed(request.HttpContext, throttle.Failed(address, null), "通行密钥验证失败");
+        return result;
+    }
+
+    /// <summary>The session for a valid passkey assertion (null when it does not verify) and whose passkey it was.</summary>
+    private static async Task<(IResult? Session, UserRecord? User)> VerifyAsync(HttpRequest request, PasskeyLoginRequest body,
         SqliteServerRepository repository, WebAuthn webAuthn, TimeProvider time, CancellationToken ct)
     {
         var rpId = WebAuthn.RpId(request);
@@ -101,21 +120,21 @@ internal static class PasskeyEndpoints
             WebAuthn.Decode(body.AuthenticatorData) is not { } authData ||
             WebAuthn.Decode(body.Signature) is not { } signature ||
             await repository.GetPasskeyAsync(WebAuthn.Encode(credentialId), ct) is not { } passkey)
-            return Results.Unauthorized();
+            return (null, null);
         if (body.UserHandle is { Length: > 0 } &&
             (WebAuthn.Decode(body.UserHandle) is not { Length: 16 } handle || new Guid(handle) != passkey.UserId))
-            return Results.Unauthorized();
+            return (null, null);
         if (!WebAuthn.VerifyClientData(clientData, "webauthn.get", challenge, rpId) ||
             !WebAuthn.VerifyAuthenticatorData(authData, rpId, null, out var signCount) ||
             !WebAuthn.VerifySignature(passkey.PublicKey, passkey.Algorithm, authData, clientData, signature))
-            return Results.Unauthorized();
+            return (null, null);
         // A counter that fails to advance indicates a cloned authenticator; synced passkeys always report 0.
-        if ((signCount != 0 || passkey.SignCount != 0) && signCount <= passkey.SignCount) return Results.Unauthorized();
+        if ((signCount != 0 || passkey.SignCount != 0) && signCount <= passkey.SignCount) return (null, null);
 
         var user = await repository.GetUserAsync(passkey.UserId, ct);
-        if (user is null || !user.Enabled || user.ExpiresAtUtc <= time.GetUtcNow()) return Results.Unauthorized();
+        if (user is null || !user.Enabled || user.ExpiresAtUtc <= time.GetUtcNow()) return (null, user);
         await repository.MarkPasskeyUsedAsync(passkey.Id, signCount, ct);
-        return await UserEndpoints.IssueSessionAsync(user, repository, time, ct, body.Remember);
+        return (await UserEndpoints.IssueSessionAsync(user, repository, time, ct, body.Remember), user);
     }
 
     private static IResult Error(string message) =>

@@ -79,7 +79,7 @@ public sealed class SqliteServerRepositoryTests
         }
 
         CollectionAssert.AreEqual(
-            new List<(long Version, long Count)> { (1L, 1L), (2L, 1L), (3L, 1L), (4L, 1L), (5L, 1L), (6L, 1L), (7L, 1L), (8L, 1L), (9L, 1L), (10L, 1L), (11L, 1L), (12L, 1L), (13L, 1L), (14L, 1L), (15L, 1L), (16L, 1L), (17L, 1L), (18L, 1L), (19L, 1L), (20L, 1L), (21L, 1L), (22L, 1L), (23L, 1L), (24L, 1L), (25L, 1L), (26L, 1L), (27L, 1L), (28L, 1L), (29L, 1L), (30L, 1L), (31L, 1L), (32L, 1L), (33L, 1L), (34L, 1L), (35L, 1L), (36L, 1L), (37L, 1L) },
+            new List<(long Version, long Count)> { (1L, 1L), (2L, 1L), (3L, 1L), (4L, 1L), (5L, 1L), (6L, 1L), (7L, 1L), (8L, 1L), (9L, 1L), (10L, 1L), (11L, 1L), (12L, 1L), (13L, 1L), (14L, 1L), (15L, 1L), (16L, 1L), (17L, 1L), (18L, 1L), (19L, 1L), (20L, 1L), (21L, 1L), (22L, 1L), (23L, 1L), (24L, 1L), (25L, 1L), (26L, 1L), (27L, 1L), (28L, 1L), (29L, 1L), (30L, 1L), (31L, 1L), (32L, 1L), (33L, 1L), (34L, 1L), (35L, 1L), (36L, 1L), (37L, 1L), (38L, 1L), (39L, 1L), (40L, 1L) },
             appliedMigrations);
 
         var names = new List<string>();
@@ -839,6 +839,67 @@ public sealed class SqliteServerRepositoryTests
     }
 
     [TestMethod]
+    public async Task NodeTrafficLimit_StopsEveryServiceUntilTheCounterIsCleared()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        var nodeId = Guid.NewGuid();
+        var agentId = await CreateAgentAsync(fixture, nodeId, "cap-token", "cap-secret");
+        var user = await fixture.Repository.CreateUserAsync(Guid.NewGuid(), "Cara", "cara", "password-hash", "User",
+            true, null, null, "cap-sub", CancellationToken.None);
+        var service = XrayService(CreateService(nodeId, Guid.NewGuid(), "capped"));
+        await fixture.Repository.CreateServiceAsync(service, CancellationToken.None);
+        Assert.IsTrue(await fixture.Repository.BindServiceAsync(user.User.Id, service.Id, CancellationToken.None));
+        Assert.IsTrue(await fixture.Repository.SetServicePublicEndpointAsync(nodeId,
+            new ServicePublicEndpointRecord(service.Id, "203.0.113.7", 443, null, fixture.Time.GetUtcNow()),
+            CancellationToken.None));
+        async Task Use(long up, long down) => Assert.IsTrue(await fixture.Repository.TryUpdateAgentSyncAsync(agentId,
+            "2.0", "linux-x64", 1, null, [], [], CancellationToken.None,
+            [new UsageBatch(Guid.NewGuid(), fixture.Time.GetUtcNow(), [new UserUsageDelta(user.User.Id, service.Id, up, down)])]));
+        async Task<(long Revision, bool Enabled)> Desired()
+        {
+            await fixture.Repository.RefreshCredentialEligibilityAsync(agentId, CancellationToken.None);
+            var state = (await fixture.Repository.GetDesiredStateForAgentAsync(agentId, CancellationToken.None))!.Value;
+            return (state.Revision, state.Services.Single().Enabled);
+        }
+        async Task<int> Listed() =>
+            (await fixture.Repository.GetSubscriptionServicesAsync("cap-sub", CancellationToken.None))!.Count;
+
+        // 30 up + 20 down of proxy traffic is billed as 100 when both directions count.
+        Assert.IsTrue(await fixture.Repository.SetNodeTrafficLimitAsync(nodeId, 100, NodeTrafficBilling.Both, CancellationToken.None));
+        await Use(30, 19);
+        var before = await Desired();
+        Assert.IsTrue(before.Enabled, "98 billed is under the cap");
+        Assert.AreEqual(1, await Listed());
+
+        await Use(0, 1);
+        var stopped = await Desired();
+        Assert.IsFalse(stopped.Enabled, "reaching the cap stops the service");
+        Assert.AreEqual(before.Revision + 1, stopped.Revision, "the stop is delivered as a new revision");
+        Assert.AreEqual(stopped, await Desired(), "staying over the cap does not bump the revision again");
+        Assert.AreEqual(0, await Listed(), "subscriptions leave the stopped node out");
+        var node = (await fixture.Repository.GetNodeObservationsAsync(CancellationToken.None)).Single();
+        Assert.AreEqual((100L, NodeTrafficBilling.Both, true), (node.TrafficLimitBytes, node.TrafficBilling, node.TrafficSuspended));
+
+        // Counting only outbound halves the billed traffic, which is under the cap again.
+        Assert.IsTrue(await fixture.Repository.SetNodeTrafficLimitAsync(nodeId, 100, NodeTrafficBilling.Outbound, CancellationToken.None));
+        Assert.IsTrue((await Desired()).Enabled);
+        Assert.IsTrue(await fixture.Repository.SetNodeTrafficLimitAsync(nodeId, 100, NodeTrafficBilling.Both, CancellationToken.None));
+        Assert.IsFalse((await Desired()).Enabled);
+
+        // Clearing the counter (as the monthly reset does) brings the services back.
+        Assert.IsTrue(await fixture.Repository.ResetNodeTrafficAsync(nodeId, CancellationToken.None));
+        var resumed = await Desired();
+        Assert.IsTrue(resumed.Enabled);
+        Assert.AreEqual(1, await Listed());
+
+        // No cap, no stop.
+        Assert.IsTrue(await fixture.Repository.SetNodeTrafficLimitAsync(nodeId, null, NodeTrafficBilling.Both, CancellationToken.None));
+        await Use(1000, 1000);
+        Assert.IsTrue((await Desired()).Enabled);
+        Assert.IsFalse(await fixture.Repository.SetNodeTrafficLimitAsync(Guid.NewGuid(), 1, NodeTrafficBilling.Both, CancellationToken.None));
+    }
+
+    [TestMethod]
     [DataRow("2026-09-09T12:00:00Z", 10, "2026-08-10T00:00:00Z")]
     [DataRow("2026-09-10T00:00:00Z", 10, "2026-09-10T00:00:00Z")]
     [DataRow("2026-01-05T00:00:00Z", 28, "2025-12-28T00:00:00Z")]
@@ -1481,6 +1542,23 @@ public sealed class SqliteServerRepositoryTests
         Assert.IsTrue(await fixture.Repository.IsRelayPortTakenAsync(relay, 9443, Guid.NewGuid(), CancellationToken.None));
         Assert.IsFalse(await fixture.Repository.IsRelayPortTakenAsync(relay, 9443, service.Id, CancellationToken.None));
         Assert.IsFalse(await fixture.Repository.IsRelayPortTakenAsync(relay, 9444, Guid.NewGuid(), CancellationToken.None));
+
+        // The relay node counts the traffic it forwards; reaching its cap stops the forward and the entry.
+        Assert.IsTrue(await fixture.Repository.SetNodeTrafficLimitAsync(relay, 100, NodeTrafficBilling.Both, CancellationToken.None));
+        Assert.IsTrue(await fixture.Repository.TryUpdateAgentSyncAsync(homeAgent, "1.0.0", "linux-x64", 0, null,
+            [], [], CancellationToken.None, [new UsageBatch(Guid.NewGuid(), fixture.Time.GetUtcNow(),
+                [new UserUsageDelta(user.User.Id, service.Id, 25, 25)])], publicIpv4: "203.0.113.10"));
+        var nodes = await fixture.Repository.GetNodeObservationsAsync(CancellationToken.None);
+        Assert.AreEqual(50L, nodes.Single(item => item.Id == relay).TrafficDownloadBytes
+                             + nodes.Single(item => item.Id == relay).TrafficUploadBytes);
+        Assert.AreEqual(50L, nodes.Single(item => item.Id == home).TrafficDownloadBytes
+                             + nodes.Single(item => item.Id == home).TrafficUploadBytes);
+        await fixture.Repository.RefreshCredentialEligibilityAsync(relayAgent, CancellationToken.None);
+        Assert.AreEqual(0, (await fixture.Repository.GetPortRelaysAsync(relay, CancellationToken.None)).Count);
+        StringAssert.Contains(await RenderSubscriptionAsync(fixture, "relay-user-token"), "proxies: []");
+        Assert.IsTrue(await fixture.Repository.ResetNodeTrafficAsync(relay, CancellationToken.None));
+        await fixture.Repository.RefreshCredentialEligibilityAsync(relayAgent, CancellationToken.None);
+        Assert.AreEqual(1, (await fixture.Repository.GetPortRelaysAsync(relay, CancellationToken.None)).Count);
 
         await fixture.Repository.SetServiceEnabledAsync(home, service.Id, false, CancellationToken.None);
         Assert.AreEqual(0, (await fixture.Repository.GetPortRelaysAsync(relay, CancellationToken.None)).Count);

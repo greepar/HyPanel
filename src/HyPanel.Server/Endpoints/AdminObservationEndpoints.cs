@@ -60,7 +60,10 @@ internal static class AdminObservationEndpoints
                 observation.TrafficResetDay,
                 observation.TrafficPeriodStartUtc,
                 HyPanel.Server.Backends.SubscriptionNames.DisplayCity(null, observation.City, observation.Region),
-                observation.CityOverride);
+                observation.CityOverride,
+                observation.TrafficLimitBytes,
+                observation.TrafficBilling,
+                observation.TrafficSuspended);
         }
 
         return Results.Json(response, ServerJsonSerializerContext.Default.AdminNodeObservationResponseArray);

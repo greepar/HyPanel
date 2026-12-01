@@ -20,6 +20,19 @@ internal static class AdminNodesEndpoints
         endpoints.MapPut("/api/admin/v1/nodes/{nodeId:guid}/city", SetCityAsync);
         endpoints.MapPut("/api/admin/v1/nodes/{nodeId:guid}/traffic-reset-day", SetTrafficResetDayAsync);
         endpoints.MapPost("/api/admin/v1/nodes/{nodeId:guid}/traffic-reset", ResetTrafficAsync);
+        endpoints.MapPut("/api/admin/v1/nodes/{nodeId:guid}/traffic-limit", SetTrafficLimitAsync);
+    }
+
+    /// <summary>The node's monthly traffic cap; reaching it stops every service on the node until the counter resets.</summary>
+    private static async Task<IResult> SetTrafficLimitAsync(Guid nodeId, SetNodeTrafficLimitRequest request,
+        HttpRequest httpRequest, AdminAuthorization authorization, SqliteServerRepository repository,
+        CancellationToken cancellationToken)
+    {
+        var access = await authorization.AuthorizeAsync(httpRequest, cancellationToken);
+        if (access != AdminAccessResult.Allowed) return AdminAuthorization.Failure(access);
+        if (request.LimitBytes is <= 0 || !NodeTrafficBilling.IsValid(request.Billing)) return Results.BadRequest();
+        return await repository.SetNodeTrafficLimitAsync(nodeId, request.LimitBytes, request.Billing, cancellationToken)
+            ? Results.NoContent() : Results.NotFound();
     }
 
     private static async Task<IResult> SetTrafficResetDayAsync(Guid nodeId, SetNodeTrafficResetDayRequest request,

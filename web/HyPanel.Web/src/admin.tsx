@@ -7,6 +7,8 @@ import { OwnSubscription } from "./subscription";
 import { PasskeyPanel } from "./passkey";
 import { UsageBreakdownView, type UsageEntry } from "./usage";
 import { BackendMark } from "./logos";
+import { WebhooksPage } from "./webhooks";
+import { LoginLogPanel } from "./loginlog";
 import {
   backendFor,
   supports,
@@ -46,6 +48,7 @@ import type {
   UserGroup,
   PreviousUsage,
 } from "./domain";
+import { billedTraffic } from "./domain";
 import {
   copyText,
   Empty,
@@ -134,6 +137,8 @@ export function AdminApp({
     <RulesPage api={api} setError={setError} />
   ) : route === "certificates" ? (
     <CertificatesPage api={api} setError={setError} />
+  ) : route === "webhooks" ? (
+    <WebhooksPage api={api} setError={setError} />
   ) : route === "settings" ? (
     <SettingsPage api={api} setError={setError} account={account} />
   ) : (
@@ -220,6 +225,7 @@ function SettingsPage({ api, setError, account }: PageProps & { account: boolean
          <section className="card panel"><SectionTitle title="Release 与数据" description="受控的官方发布来源" /><dl className="facts-list"><div><dt>Agent Release</dt><dd>{settings.agentReleaseVersion ?? "Unavailable"}</dd></div>{Object.entries(settings.backendReleases).map(([name, version]) => <div key={name}><dt>{name}</dt><dd>{version}</dd></div>)}<div><dt>数据目录</dt><dd>{settings.dataDirectory}</dd></div><div><dt>数据库</dt><dd>{formatBytes(settings.databaseSizeBytes)}</dd></div></dl></section>
           {account && <PasskeyPanel api={api} setError={setError} />}
           <BackupPanel api={api} setError={setError} />
+          <LoginLogPanel api={api} setError={setError} />
        </div>
     </Page>
   );
@@ -1524,6 +1530,7 @@ function NodeDetailPage({
       description={
         <span className="meta-line">
           <span>{node.online ? "在线" : `离线 · ${formatRelative(node.lastSeenAt)}`}</span>
+          {node.trafficSuspended && <span className="text-danger">流量已达上限，服务已停止</span>}
           {node.publicIpv4 && <span className="mono">{node.publicIpv4}</span>}
           {node.publicIpv6 && <span className="mono">{node.publicIpv6}</span>}
           <span>{node.platform ?? "未知平台"}</span>
@@ -1589,7 +1596,11 @@ function NodeOverview({ api, node, services }: { api: ApiClient; node: Node; ser
         <Stat
           label="代理流量"
           value={formatBytes(proxyUp + proxyDown)}
-          note={`↑ ${formatBytes(proxyUp)} · ↓ ${formatBytes(proxyDown)} · ${node.trafficResetDay ? `每月 ${node.trafficResetDay} 日重置` : "不重置"}`}
+          percent={node.trafficLimitBytes ? percentOf(billedTraffic(node), node.trafficLimitBytes) : null}
+          tone={node.trafficSuspended ? "bad" : undefined}
+          note={node.trafficLimitBytes
+            ? `${node.trafficSuspended ? "已达上限，服务已停止" : `按${node.trafficBilling === "Outbound" ? "出站" : "双向"}计 ${formatBytes(billedTraffic(node))} / ${formatBytes(node.trafficLimitBytes)}`} · ${node.trafficResetDay ? `每月 ${node.trafficResetDay} 日重置` : "不重置"}`
+            : `↑ ${formatBytes(proxyUp)} · ↓ ${formatBytes(proxyDown)} · ${node.trafficResetDay ? `每月 ${node.trafficResetDay} 日重置` : "不重置"}`}
         />
         <Stat
           label="运行时间"
@@ -1779,6 +1790,24 @@ function NodeSettings({
   useEffect(() => setName(node.displayName), [node.displayName]);
   useEffect(() => setCity(node.cityOverride ?? ""), [node.cityOverride]);
   const identityChanged = (name.trim() && name.trim() !== node.displayName) || city.trim() !== (node.cityOverride ?? "");
+  const [limitGb, setLimitGb] = useState(gbFromBytes(node.trafficLimitBytes ?? null));
+  const [billing, setBilling] = useState<"Both" | "Outbound">(node.trafficBilling ?? "Both");
+  useEffect(() => setLimitGb(gbFromBytes(node.trafficLimitBytes ?? null)), [node.trafficLimitBytes]);
+  useEffect(() => setBilling(node.trafficBilling ?? "Both"), [node.trafficBilling]);
+  const limitValid = limitGb.trim() === "" || Number(limitGb) > 0;
+  const limitChanged = limitGb.trim() !== gbFromBytes(node.trafficLimitBytes ?? null) || billing !== (node.trafficBilling ?? "Both");
+  const saveLimit = async (event: Event) => {
+    event.preventDefault();
+    if (!limitValid) return;
+    const bytes = limitGb.trim() ? Math.round(Number(limitGb) * GIB) : null;
+    try {
+      await api.setNodeTrafficLimit(node.id, bytes, billing);
+      setError(bytes ? `已设置流量上限 ${formatBytes(bytes)}，达到后节点会停止所有服务。` : "已取消节点流量上限。");
+      reload();
+    } catch (reason) {
+      setError(messageFor(reason, "无法保存流量上限"));
+    }
+  };
   const rename = async (event: Event) => {
     event.preventDefault();
     const value = name.trim();
@@ -1901,6 +1930,35 @@ function NodeSettings({
         <p className="muted small">
           只清零节点页显示的代理流量，用户的已用流量和限额按各自的重置日处理。重置时间为 UTC 0 点（北京时间 8 点）。
         </p>
+        <form className="modal-form" onSubmit={(event) => void saveLimit(event)}>
+          <label>
+            每月流量上限（GB）
+            <input inputMode="decimal" value={limitGb} placeholder="不限"
+              onInput={(event) => setLimitGb(event.currentTarget.value)} />
+          </label>
+          <label>
+            厂商计费方式
+            <Select
+              ariaLabel="厂商计费方式"
+              value={billing}
+              options={[
+                { value: "Both", label: "双向计费（代理流量 × 2）" },
+                { value: "Outbound", label: "只算出站（代理流量 × 1）" },
+              ]}
+              onChange={(value) => setBilling(value as "Both" | "Outbound")}
+            />
+          </label>
+          <p className="field-help">
+            {node.trafficLimitBytes
+              ? `本期已计 ${formatBytes(billedTraffic(node))} / ${formatBytes(node.trafficLimitBytes)}${node.trafficSuspended ? "，已达上限，服务已停止" : ""}。`
+              : "留空为不限。"}
+            达到上限后节点上的所有服务会停止，订阅里也不再出现这台节点；到重置日、立即清零或调高上限后约 10 秒内自动恢复。
+            代理转发的流量在网卡上进出各一次，所以双向计费的厂商要按两倍算。SSH、系统更新等不走代理的流量统计不到，建议比套餐额度少设一些。
+          </p>
+          <button className="button button-primary" type="submit" disabled={!limitValid || !limitChanged}>
+            保存
+          </button>
+        </form>
       </section>
       <section className="card panel">
         <SectionTitle title="Agent 更新" description={agentUpdateLabel(node)} />
@@ -2144,7 +2202,11 @@ function ServicesPage({ api, setError, node }: PageProps & { node: Node }) {
       <div className="section-toolbar">
         <div>
           <strong>{services.length} 个服务实例</strong>
-          {applyingNode && failing.length > 0 ? (
+          {node.trafficSuspended ? (
+            <span className="live-status live-status-error" role="status">
+              本期流量已达上限，节点上的服务已全部停止。到重置日、清零流量或调高上限后会自动恢复。
+            </span>
+          ) : applyingNode && failing.length > 0 ? (
             <span className="live-status live-status-error" role="status">
               {failing.map((service) => `“${service.name}”`).join("、")} 没能启动，其他服务已按新配置运行。按下方的错误说明修改后再保存。
             </span>
@@ -3615,6 +3677,7 @@ function NodeSummary({ node }: { node: Node }) {
         <strong><NodeName node={node} /></strong>
         <small>
           {node.online ? "在线" : node.agentId ? "离线" : "等待安装"}
+          {node.trafficSuspended && <span className="text-danger"> · 流量超额停服</span>}
           {node.publicIpv4 && <span className="mono"> · {node.publicIpv4}</span>}
         </small>
       </span>

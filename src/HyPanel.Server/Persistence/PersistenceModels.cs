@@ -69,7 +69,29 @@ internal sealed record NodeObservationRecord(
     DateTimeOffset? TrafficPeriodStartUtc = null,
     string? City = null,
     string? Region = null,
-    string? CityOverride = null);
+    string? CityOverride = null,
+    long? TrafficLimitBytes = null,
+    string TrafficBilling = NodeTrafficBilling.Both,
+    bool TrafficSuspended = false);
+
+/// <summary>How the node's provider bills traffic, which sets how proxy traffic counts against the node's cap.</summary>
+internal static class NodeTrafficBilling
+{
+    /// <summary>In and out both billed: each proxied byte crosses the network card twice, so it counts double.</summary>
+    public const string Both = "Both";
+
+    /// <summary>Only outbound billed: each proxied byte leaves the node once.</summary>
+    public const string Outbound = "Outbound";
+
+    public static bool IsValid(string? value) => value is Both or Outbound;
+
+    /// <summary>The traffic the provider bills for this much proxy traffic; saturates instead of overflowing.</summary>
+    public static long Billed(long uploadBytes, long downloadBytes, string billing)
+    {
+        var total = uploadBytes > long.MaxValue - downloadBytes ? long.MaxValue : uploadBytes + downloadBytes;
+        return billing == Both ? (total > long.MaxValue / 2 ? long.MaxValue : total * 2) : total;
+    }
+}
 
 internal sealed record AgentUpdateTargetRecord(
     Guid NodeId,

@@ -306,7 +306,8 @@ internal sealed partial class SqliteServerRepository(
                                        a.update_started_at_utc, a.update_error, a.public_ipv4, a.country_code,
                                        a.public_ipv6, n.traffic_upload_bytes, n.traffic_download_bytes,
                                        n.traffic_reset_day, COALESCE(n.traffic_reset_at_utc, n.created_at_utc),
-                                       a.city, a.region, n.city_override
+                                       a.city, a.region, n.city_override,
+                                       n.traffic_limit_bytes, n.traffic_billing, n.traffic_suspended
                               FROM nodes n
                               LEFT JOIN agents a ON a.node_id = n.id
                               ORDER BY n.created_at_utc, n.id;
@@ -340,7 +341,10 @@ internal sealed partial class SqliteServerRepository(
                 SqliteValue.ToDateTimeOffset(reader.GetString(22)),
                 reader.IsDBNull(23) ? null : reader.GetString(23),
                 reader.IsDBNull(24) ? null : reader.GetString(24),
-                reader.IsDBNull(25) ? null : reader.GetString(25)));
+                reader.IsDBNull(25) ? null : reader.GetString(25),
+                reader.IsDBNull(26) ? null : reader.GetInt64(26),
+                reader.GetString(27),
+                reader.GetInt64(28) != 0));
         }
 
         return observations;
@@ -1027,7 +1031,7 @@ internal sealed partial class SqliteServerRepository(
         await using var connection = await connectionFactory.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText = """
-                               SELECT n.desired_revision, s.id, s.node_id, s.name, s.backend_type, s.backend_version, s.enabled, s.config_schema_version, s.config_json, s.created_at_utc, s.updated_at_utc, s.backend_update_policy
+                               SELECT n.desired_revision, s.id, s.node_id, s.name, s.backend_type, s.backend_version, s.enabled, s.config_schema_version, s.config_json, s.created_at_utc, s.updated_at_utc, s.backend_update_policy, n.traffic_suspended
                               FROM agents a INNER JOIN nodes n ON n.id = a.node_id LEFT JOIN service_instances s ON s.node_id = n.id
                               WHERE a.id = @agentId ORDER BY s.created_at_utc, s.id;
                               """;
@@ -1035,13 +1039,15 @@ internal sealed partial class SqliteServerRepository(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var revision = reader.GetInt64(0);
+        // A node stopped by its traffic cap keeps its services configured but runs none of them.
+        var suspended = reader.GetInt64(12) != 0;
         var services = new List<ServiceInstanceRecord>();
         do
         {
             if (!reader.IsDBNull(1))
                 services.Add(new ServiceInstanceRecord(SqliteValue.ToGuid(reader.GetString(1)),
                     SqliteValue.ToGuid(reader.GetString(2)), reader.GetString(3), reader.GetString(4),
-                    reader.GetString(5), reader.GetInt64(6) != 0, reader.GetInt32(7), reader.GetString(8),
+                    reader.GetString(5), reader.GetInt64(6) != 0 && !suspended, reader.GetInt32(7), reader.GetString(8),
                     SqliteValue.ToDateTimeOffset(reader.GetString(9)),
                     SqliteValue.ToDateTimeOffset(reader.GetString(10)), reader.GetString(11)));
         } while (await reader.ReadAsync(cancellationToken));
@@ -1075,6 +1081,18 @@ internal sealed partial class SqliteServerRepository(
         update.Parameters.AddWithValue("@agent", agentId.ToString("D"));
         update.Parameters.AddWithValue("@now", now);
         var changed = await update.ExecuteNonQueryAsync(cancellationToken);
+        await using (var cap = connection.CreateCommand())
+        {
+            // Whether the node has reached its traffic cap; a change bumps the revision once, like eligibility.
+            cap.Transaction = transaction;
+            cap.CommandText = $"""
+                UPDATE nodes SET traffic_suspended = {NodeOverTrafficLimitSql}
+                WHERE id=(SELECT node_id FROM agents WHERE id=@agent)
+                  AND traffic_suspended <> {NodeOverTrafficLimitSql};
+                """;
+            cap.Parameters.AddWithValue("@agent", agentId.ToString("D"));
+            changed += await cap.ExecuteNonQueryAsync(cancellationToken);
+        }
         if (changed > 0)
         {
             await using var revision = connection.CreateCommand();
@@ -1379,7 +1397,10 @@ internal sealed partial class SqliteServerRepository(
                                                                ELSE traffic_upload_bytes + @upload END,
                                    traffic_download_bytes = CASE WHEN traffic_download_bytes > @maximum - @download THEN @maximum
                                                                  ELSE traffic_download_bytes + @download END
-                               WHERE id = (SELECT node_id FROM service_instances WHERE id = @service);
+                               WHERE id = (SELECT node_id FROM service_instances WHERE id = @service)
+                                  -- A relay entry carries the same bytes, so its provider bills them too.
+                                  OR lower(id) = (SELECT lower(json_extract(config_json,'$.relayNodeId'))
+                                                  FROM service_instances WHERE id = @service);
                                """;
             node.Parameters.AddWithValue("@service", record.ServiceId.ToString("D"));
             node.Parameters.AddWithValue("@upload", record.UploadBytes);

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using HyPanel.Server.Persistence;
+using HyPanel.Server.Security;
 using Microsoft.Data.Sqlite;
 
 namespace HyPanel.Server.Endpoints;
@@ -35,32 +36,91 @@ internal static class UserEndpoints
         endpoints.MapGet("/api/user/v1/subscription-token", GetOwnTokenAsync);
     }
 
-    private static async Task<IResult> LoginAsync(LoginRequest request, SqliteServerRepository repository,
-        PasswordService passwords, TimeProvider time, CancellationToken ct)
+    private static async Task<IResult> LoginAsync(LoginRequest request, HttpContext http, SqliteServerRepository repository,
+        PasswordService passwords, LoginThrottle throttle, TimeProvider time, CancellationToken ct)
     {
+        var address = ClientAddress(http);
         if (!TryUsername(request.Username, out _, out var normalized) ||
-            request.Password is not { Length: >= 1 and <= 256 }) return Results.Unauthorized();
+            request.Password is not { Length: >= 1 and <= 256 })
+        {
+            await RecordLoginAsync(http, repository, time, request.Username, LoginMethods.Password, LoginResults.Failed, ct);
+            return SignInFailed(http, throttle.Failed(address, null), "用户名或密码不正确");
+        }
+        if (throttle.RetryAfter(address, normalized) is { } wait)
+        {
+            await RecordLoginAsync(http, repository, time, request.Username, LoginMethods.Password, LoginResults.Locked, ct);
+            return LockedOut(http, wait);
+        }
         var (user, hash) = await repository.GetLoginUserAsync(normalized, ct);
         if (user is null || hash is null || !user.Enabled || user.ExpiresAtUtc <= time.GetUtcNow() ||
-            !passwords.Verify(request.Password, hash)) return Results.Unauthorized();
+            !passwords.Verify(request.Password, hash))
+        {
+            await RecordLoginAsync(http, repository, time, request.Username, LoginMethods.Password, LoginResults.Failed, ct);
+            return SignInFailed(http, throttle.Failed(address, normalized), "用户名或密码不正确");
+        }
+        throttle.Succeeded(address, normalized);
+        await RecordLoginAsync(http, repository, time, user.Username, LoginMethods.Password, LoginResults.Success, ct);
         return await IssueSessionAsync(user, repository, time, ct, request.Remember);
     }
+
+    internal static string ClientAddress(HttpContext http) => http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+    /// <summary>Writes the attempt to the login log; what was typed and the browser are cut to a sane length.</summary>
+    internal static Task RecordLoginAsync(HttpContext http, SqliteServerRepository repository, TimeProvider time,
+        string? username, string method, string result, CancellationToken ct)
+    {
+        static string? Cut(string? value, int length) =>
+            string.IsNullOrWhiteSpace(value) ? null : value.Trim() is var trimmed && trimmed.Length > length ? trimmed[..length] : value.Trim();
+        return repository.RecordLoginEventAsync(new LoginEventRecord(Guid.NewGuid(), time.GetUtcNow(), Cut(username, 64),
+            method, result, ClientAddress(http), Cut(http.Request.Headers.UserAgent.ToString(), 300)), ct);
+    }
+
+    /// <summary>429 with how long to wait, in minutes the user can read and in Retry-After.</summary>
+    internal static IResult LockedOut(HttpContext http, TimeSpan wait)
+    {
+        var seconds = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds));
+        http.Response.Headers.RetryAfter = seconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Results.Json(new ApiErrorResponse($"登录失败次数过多，请 {Math.Max(1, (seconds + 59) / 60)} 分钟后再试。"),
+            ServerJsonSerializerContext.Default.ApiErrorResponse, statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
+    /// <summary>A failed sign-in; the last couple of tries say how many are left before the lockout.</summary>
+    internal static IResult SignInFailed(HttpContext http, int triesLeft, string reason) =>
+        triesLeft switch
+        {
+            0 => LockedOut(http, LoginThrottle.Lockout),
+            <= 2 => Results.Json(new ApiErrorResponse($"{reason}，再错 {triesLeft} 次将锁定 {(int)LoginThrottle.Lockout.TotalMinutes} 分钟。"),
+                ServerJsonSerializerContext.Default.ApiErrorResponse, statusCode: StatusCodes.Status401Unauthorized),
+            _ => Results.Unauthorized(),
+        };
 
     private static async Task<IResult> SetupStatusAsync(SqliteServerRepository repository, CancellationToken ct) =>
         Results.Json(new SetupStatusResponse((await repository.GetUsersAsync(ct)).Count == 0),
             ServerJsonSerializerContext.Default.SetupStatusResponse);
 
     /// <summary>First run only: creates the initial administrator and signs it in.</summary>
-    private static async Task<IResult> SetupAsync(SetupRequest request, AdminTokenAuthentication bootstrap,
-        SqliteServerRepository repository, PasswordService passwords, TimeProvider time, CancellationToken ct)
+    private static async Task<IResult> SetupAsync(SetupRequest request, HttpContext http, AdminTokenAuthentication bootstrap,
+        SqliteServerRepository repository, PasswordService passwords, LoginThrottle throttle, TimeProvider time,
+        CancellationToken ct)
     {
-        if (!bootstrap.Matches(request.Token)) return Results.Unauthorized();
+        var address = ClientAddress(http);
+        if (throttle.RetryAfter(address, "#setup") is { } wait)
+        {
+            await RecordLoginAsync(http, repository, time, request.Username, LoginMethods.Setup, LoginResults.Locked, ct);
+            return LockedOut(http, wait);
+        }
+        if (!bootstrap.Matches(request.Token))
+        {
+            await RecordLoginAsync(http, repository, time, request.Username, LoginMethods.Setup, LoginResults.Failed, ct);
+            return SignInFailed(http, throttle.Failed(address, "#setup"), "安装令牌不正确");
+        }
         if ((await repository.GetUsersAsync(ct)).Count != 0) return Results.Conflict();
         if (!TryUsername(request.Username, out var username, out var normalized) ||
             request.Password is not { Length: >= MinimumPasswordLength and <= 256 }) return Results.BadRequest();
         var issue = await repository.CreateUserAsync(Guid.NewGuid(), username, normalized, passwords.Hash(request.Password),
             "Admin", true, null, null, NewToken(), ct);
         await repository.SetUserGroupAsync(issue.User.Id, SqliteServerRepository.DefaultGroupId, ct);
+        await RecordLoginAsync(http, repository, time, issue.User.Username, LoginMethods.Setup, LoginResults.Success, ct);
         return await IssueSessionAsync(issue.User, repository, time, ct);
     }
 

@@ -37,6 +37,30 @@ internal sealed partial class SqliteServerRepository
         return await cmd.ExecuteNonQueryAsync(ct) == 1;
     }
 
+    /// <summary>
+    /// 1 when the node's billed traffic (proxy traffic, doubled when both directions are billed) has reached its cap,
+    /// else 0; written against the <c>nodes</c> row being updated.
+    /// </summary>
+    internal const string NodeOverTrafficLimitSql =
+        "(CASE WHEN traffic_limit_bytes IS NOT NULL AND (traffic_upload_bytes + traffic_download_bytes)"
+        + " * (CASE traffic_billing WHEN 'Both' THEN 2 ELSE 1 END) >= traffic_limit_bytes THEN 1 ELSE 0 END)";
+
+    /// <summary>
+    /// Sets the node's monthly traffic cap (null for none) and how its provider bills. The node stops or resumes on
+    /// its next sync; the counter is not touched.
+    /// </summary>
+    public async Task<bool> SetNodeTrafficLimitAsync(Guid nodeId, long? limitBytes, string billing,
+        CancellationToken ct)
+    {
+        await using var c = await connectionFactory.OpenAsync(ct);
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "UPDATE nodes SET traffic_limit_bytes=@limit, traffic_billing=@billing WHERE id=@id;";
+        cmd.Parameters.AddWithValue("@id", nodeId.ToString("D"));
+        cmd.Parameters.AddWithValue("@limit", limitBytes is null ? DBNull.Value : limitBytes.Value);
+        cmd.Parameters.AddWithValue("@billing", billing);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
     /// <summary>Clears the node's traffic counter now. Users' usage and limits are not touched.</summary>
     public async Task<bool> ResetNodeTrafficAsync(Guid nodeId, CancellationToken ct)
     {

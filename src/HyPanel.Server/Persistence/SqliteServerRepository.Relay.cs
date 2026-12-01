@@ -32,9 +32,10 @@ internal sealed partial class SqliteServerRepository
         command.CommandText = """
             SELECT s.id,CAST(json_extract(s.config_json,'$.relayPort') AS INTEGER),a.public_ipv4,
                 CAST(json_extract(s.config_json,'$.listenPort') AS INTEGER)
-            FROM service_instances s LEFT JOIN agents a ON a.node_id=s.node_id
-            WHERE s.enabled=1 AND s.node_id<>@node
-                AND lower(json_extract(s.config_json,'$.relayNodeId'))=@node;
+            FROM service_instances s JOIN nodes n ON n.id=s.node_id LEFT JOIN agents a ON a.node_id=s.node_id
+            WHERE s.enabled=1 AND s.node_id<>@node AND n.traffic_suspended=0
+                AND lower(json_extract(s.config_json,'$.relayNodeId'))=@node
+                AND NOT EXISTS (SELECT 1 FROM nodes r WHERE lower(r.id)=@node AND r.traffic_suspended=1);
             """;
         command.Parameters.AddWithValue("@node", nodeId.ToString("D").ToLowerInvariant());
         var rules = new List<PortRelayRule>();

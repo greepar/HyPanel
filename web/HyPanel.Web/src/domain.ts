@@ -1,6 +1,6 @@
 export type Theme = 'light' | 'dark' | 'system'
 export type NodeTab = 'overview' | 'services' | 'network' | 'logs' | 'settings'
-export type AdminRoute = 'overview' | 'nodes' | 'users' | 'rules' | 'certificates' | 'settings' | `nodes/${string}/${NodeTab}`
+export type AdminRoute = 'overview' | 'nodes' | 'users' | 'rules' | 'certificates' | 'webhooks' | 'settings' | `nodes/${string}/${NodeTab}`
 export type AppRoute = AdminRoute | 'subscription'
 export type Role = 'Admin' | 'User'
 export type ServerUpdate = { currentVersion: string; latestVersion: string | null; deploymentMode: 'BareMetal' | 'Docker'; updateAvailable: boolean; status: string; error: string | null }
@@ -68,7 +68,17 @@ export type Node = {
   trafficDownloadBytes?: number
   trafficResetDay?: number | null
   trafficPeriodStart?: string | null
+  /** Monthly cap on billed traffic; null for none. */
+  trafficLimitBytes?: number | null
+  /** How the provider bills: 'Both' counts proxy traffic twice, 'Outbound' once. */
+  trafficBilling?: 'Both' | 'Outbound'
+  /** The cap was reached: every service on the node is stopped until the counter resets. */
+  trafficSuspended?: boolean
 }
+
+/** The traffic the provider bills for the node's proxy traffic so far. */
+export const billedTraffic = (node: Node) =>
+  ((node.trafficUploadBytes ?? 0) + (node.trafficDownloadBytes ?? 0)) * (node.trafficBilling === 'Outbound' ? 1 : 2)
 
 export type Runtime = {
   status: number
@@ -191,3 +201,15 @@ export type RouteForm = { id: string; name: string; exit: ExitForm }
 export type ServiceForm = { backendType: string; name: string; version: string; values: Record<string, string>; routes: RouteForm[] }
 export type ServicePayload = { name: string; backendType: string; backendVersion: string; configSchemaVersion: 1; configJson: string }
 
+
+export type WebhookDelivery = { id: string; webhookId: string; event: string; title: string; attempt: number; success: boolean; statusCode: number | null; error: string | null; attemptedAtUtc: string }
+/** A webhook as listed; the URL is shown as scheme and host only, since bot URLs carry their token. */
+/** Header values come back as "[REDACTED]"; sending that back keeps the saved value. */
+export type WebhookHeader = { name: string; value: string }
+export type Webhook = { id: string; name: string; urlPreview: string; bodyTemplate: string; events: string[] | null; enabled: boolean; createdAtUtc: string; updatedAtUtc: string; lastDelivery: WebhookDelivery | null; headers: WebhookHeader[] }
+export type WebhookEvent = { type: string; group: string; label: string }
+export type WebhookList = { webhooks: Webhook[]; events: WebhookEvent[]; deliveries: WebhookDelivery[]; defaultTemplate: string }
+/** url null keeps the stored one; events null means all. */
+export type WebhookSave = { name: string; url: string | null; bodyTemplate: string; events: string[] | null; enabled: boolean; headers: WebhookHeader[] }
+/** A sign-in attempt from the login log; username is what was typed (null for an unknown passkey). */
+export type LoginEvent = { id: string; occurredAtUtc: string; username: string | null; method: 'Password' | 'Passkey' | 'Setup'; result: 'Success' | 'Failed' | 'Locked'; ipAddress: string; userAgent: string | null }

@@ -589,6 +589,7 @@ internal sealed partial class SqliteServerRepository
                            LEFT JOIN certificates c ON c.id=json_extract(s.config_json,'$.certificateId')
                            JOIN user_service_credentials k ON k.user_id=b.user_id AND k.service_id=b.service_id
                            WHERE b.user_id=@user AND s.enabled=1 AND k.status='Active'
+                             AND n.traffic_suspended=0 AND COALESCE(rn.traffic_suspended,0)=0
                              AND (p.host IS NOT NULL OR CASE WHEN rn.id IS NULL
                                                                  THEN COALESCE(a.public_ipv4,CASE WHEN s.ipv6_entry=1 THEN a.public_ipv6 END)
                                                              ELSE COALESCE(ra.public_ipv4,CASE WHEN s.ipv6_entry=1 THEN ra.public_ipv6 END) END IS NOT NULL)

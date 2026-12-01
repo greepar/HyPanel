@@ -594,6 +594,7 @@ a.issue:hover, .snapshot-row:hover { background: var(--surface-2) }
 .service-card.applying { border-color: color-mix(in srgb, var(--info) 40%, var(--border)) }
 .live-status { display: inline-flex; align-items: center; gap: 7px; color: var(--info) !important }
 .live-status.live-status-error { color: var(--danger) !important }
+.text-danger { color: var(--danger) }
 @keyframes breathe { 0%, 100% { opacity: .35; transform: scale(.8) } 50% { opacity: 1; transform: scale(1) } }
 
 /* ---------- live log console ---------- */
@@ -808,3 +809,46 @@ a.issue:hover, .snapshot-row:hover { background: var(--surface-2) }
 .certificate-row .acme-error { color: var(--danger) }
 .certificate-row .acme-muted { color: var(--muted) }
 .certificate-row .acme-busy .pending-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: breathe 1.4s ease-in-out infinite }
+.webhook-template { min-height: 120px }
+.label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.header-editor { display: grid; gap: 8px }
+.header-editor-title { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px }
+.header-editor-title > div { display: grid; gap: 2px }
+.header-editor-title small { color: var(--muted); font-size: 12px }
+.header-editor-title .button { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto }
+.header-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: 8px; align-items: center }
+.header-remove { display: inline-flex; align-items: center; justify-content: center; width: 36px; padding: 0 }
+/* Notifications: one line per webhook and per delivery, like the node list. */
+.hook-list + .table-card { margin-top: 16px }
+.hook-row { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto auto; gap: 14px; align-items: center; min-height: 64px; padding: 10px 16px }
+.hook-row + .hook-row { border-top: 1px solid var(--border) }
+.hook-main, .delivery-main { display: grid; gap: 3px; min-width: 0 }
+.hook-main strong { font-size: 14px; font-weight: 600 }
+.hook-main small, .delivery-main small { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap }
+.hook-last { color: var(--muted); font-size: 12px; white-space: nowrap }
+.hook-last.failed { color: var(--danger) }
+.hook-row .row-actions { flex-wrap: nowrap; gap: 10px }
+.hook-section-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--border) }
+.hook-section-title h2 { margin: 0; font-size: 14px; font-weight: 600 }
+.hook-section-title small { color: var(--muted); font-size: 12px }
+.delivery-row { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 10px 16px; font-size: 13px }
+.delivery-row + .delivery-row { border-top: 1px solid var(--border) }
+.delivery-main > span { display: flex; align-items: baseline; gap: 10px; min-width: 0 }
+.delivery-main .delivery-error { color: var(--danger); white-space: normal }
+.delivery-row time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap }
+.hook-more { width: 100%; padding: 10px; border: 0; border-top: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; font-size: 12px }
+.hook-more:hover { color: var(--text); background: var(--surface-2) }
+@media (max-width: 640px) {
+  .hook-row { grid-template-columns: 8px minmax(0, 1fr) auto; }
+  .hook-last { display: none }
+  .hook-section-title { flex-direction: column; gap: 2px }
+}
+.login-log { grid-column: 1 / -1 }
+.login-log .hook-section-title { align-items: center }
+.login-log .hook-section-title > div:first-child { display: grid; gap: 2px }
+.login-row { grid-template-columns: 8px minmax(0, 1fr) 52px minmax(0, 150px) 72px }
+.login-result { color: var(--muted); font-size: 12px }
+.login-result.failed { color: var(--danger) }
+.login-ip { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap }
+.login-row time { text-align: right }
+@media (max-width: 640px) { .login-row { grid-template-columns: 8px minmax(0, 1fr) 44px 64px } .login-ip { display: none } }

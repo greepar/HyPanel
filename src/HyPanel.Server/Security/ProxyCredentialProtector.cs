@@ -103,6 +103,19 @@ internal sealed class ProxyCredentialProtector
     public string UnprotectCertificateKey(Guid certificateId, ProtectedCredential value) =>
         UnprotectCore(value, Encoding.UTF8.GetBytes($"hypanel:certificate-key:v1:{certificateId:D}"));
 
+    public ProtectedCredential ProtectWebhookUrl(Guid webhookId, string url) =>
+        ProtectCore(url, Encoding.UTF8.GetBytes($"hypanel:webhook-url:v1:{webhookId:D}"));
+
+    public string UnprotectWebhookUrl(Guid webhookId, ProtectedCredential value) =>
+        UnprotectCore(value, Encoding.UTF8.GetBytes($"hypanel:webhook-url:v1:{webhookId:D}"));
+
+    /// <summary>The webhook's extra request headers, as JSON.</summary>
+    public ProtectedCredential ProtectWebhookHeaders(Guid webhookId, string json) =>
+        ProtectCore(json, Encoding.UTF8.GetBytes($"hypanel:webhook-headers:v1:{webhookId:D}"));
+
+    public string UnprotectWebhookHeaders(Guid webhookId, ProtectedCredential value) =>
+        UnprotectCore(value, Encoding.UTF8.GetBytes($"hypanel:webhook-headers:v1:{webhookId:D}"));
+
     private ProtectedCredential ProtectCore(string value, byte[] associatedData)
     {
         var nonce = RandomNumberGenerator.GetBytes(12);

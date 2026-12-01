@@ -1,3 +1,4 @@
+using HyPanel.Server.Persistence;
 using HyPanel.Shared.Contracts;
 
 namespace HyPanel.Server.Endpoints;
@@ -42,9 +43,38 @@ internal sealed record AdminNodeObservationResponse(
     int? TrafficResetDay = null,
     DateTimeOffset? TrafficPeriodStart = null,
     string? DetectedCity = null,
-    string? CityOverride = null);
+    string? CityOverride = null,
+    long? TrafficLimitBytes = null,
+    string TrafficBilling = "Both",
+    bool TrafficSuspended = false);
 
 internal sealed record SetNodeCityRequest(string? City);
+
+internal sealed record SetNodeTrafficLimitRequest(long? LimitBytes, string Billing);
+
+/// <summary>
+/// A webhook to create or replace. On replace an empty <see cref="Url"/> keeps the stored one. Null
+/// <see cref="Events"/> means all, including ones added later.
+/// </summary>
+internal sealed record WebhookSaveRequest(string Name, string? Url, string BodyTemplate, string[]? Events, bool Enabled,
+    WebhookHeader[]? Headers = null);
+
+/// <summary>Header values are secrets (Authorization): they come back as [REDACTED], and sending that keeps them.</summary>
+internal sealed record WebhookResponse(Guid Id, string Name, string UrlPreview, string BodyTemplate,
+    string[]? Events, bool Enabled, DateTimeOffset CreatedAtUtc, DateTimeOffset UpdatedAtUtc,
+    WebhookDeliveryResponse? LastDelivery, WebhookHeader[] Headers);
+
+internal sealed record WebhookDeliveryResponse(Guid Id, Guid WebhookId, string Event, string Title, int Attempt,
+    bool Success, int? StatusCode, string? Error, DateTimeOffset AttemptedAtUtc);
+
+internal sealed record WebhookEventResponse(string Type, string Group, string Label);
+
+/// <summary>A sign-in attempt. Method: Password, Passkey or Setup; Result: Success, Failed or Locked.</summary>
+internal sealed record LoginEventResponse(Guid Id, DateTimeOffset OccurredAtUtc, string? Username, string Method,
+    string Result, string IpAddress, string? UserAgent);
+
+internal sealed record WebhookListResponse(WebhookResponse[] Webhooks, WebhookEventResponse[] Events,
+    WebhookDeliveryResponse[] Deliveries, string DefaultTemplate);
 
 internal sealed record SetNodeTrafficResetDayRequest(int? Day);
 

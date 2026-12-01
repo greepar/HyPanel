@@ -39,8 +39,12 @@ public static class Program
         builder.Services.AddSingleton<AgentAuthentication>();
         builder.Services.AddSingleton<UserAuthentication>();
         builder.Services.AddSingleton<PasswordService>();
+        builder.Services.AddSingleton<HyPanel.Server.Security.LoginThrottle>();
         builder.Services.AddSingleton<WebAuthn>();
         builder.Services.AddHostedService<TrafficResetWorker>();
+        builder.Services.AddSingleton<HyPanel.Server.Notifications.WebhookDispatcher>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<HyPanel.Server.Notifications.WebhookDispatcher>());
+        builder.Services.AddHostedService<HyPanel.Server.Notifications.NotificationWatcher>();
         builder.Services.AddSingleton<ProxyCredentialProtector>();
         builder.Services.AddSingleton<ServerProcessControl>();
         builder.Services.AddSingleton<ServerOperationCoordinator>();
@@ -70,6 +74,10 @@ public static class Program
         builder.Services.AddHostedService(sp => sp.GetRequiredService<HyPanel.Server.Acme.AcmeWorker>());
         builder.Services.AddSingleton<BackendArtifactCatalog>();
         builder.Services.AddHttpClient("backend-release-sync", client => client.Timeout = TimeSpan.FromMinutes(10));
+        // Webhook targets are chat bots and the admin's own endpoints: short timeout, redirects not followed.
+        builder.Services.AddHttpClient(HyPanel.Server.Notifications.WebhookDispatcher.HttpClientName,
+                client => client.Timeout = TimeSpan.FromSeconds(10))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
         builder.Services.AddSingleton<BackendReleaseSyncWorker>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<BackendReleaseSyncWorker>());
         builder.Services.AddSingleton<InstallCodeService>();
@@ -135,6 +143,8 @@ public static class Program
         AdminCertificatesEndpoints.Map(app);
         AdminBackendEndpoints.Map(app);
         AdminGroupEndpoints.Map(app);
+        AdminWebhookEndpoints.Map(app);
+        AdminLoginEventsEndpoints.Map(app);
         SubscriptionTemplateEndpoints.Map(app);
         SubscriptionRulesEndpoints.Map(app);
         AdminObservationEndpoints.Map(app);

@@ -31,6 +31,7 @@ export default defineConfig({
           { text: '转发入口', link: '/guide/relay' },
           { text: '用户与订阅', link: '/guide/users' },
           { text: 'TLS 证书', link: '/guide/certificates' },
+          { text: '通知（Webhook）', link: '/guide/notifications' },
           { text: '更新与备份', link: '/guide/maintenance' },
         ],
       },
