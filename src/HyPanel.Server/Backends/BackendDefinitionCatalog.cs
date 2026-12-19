@@ -71,11 +71,11 @@ internal static class BackendDefinitionCatalog
             Hysteria2Defaults, MinimumAgentVersion: "0.5.34"),
         new("xray", "Xray REALITY", "Xray-core", "VLESS + TCP + REALITY", "VLESS Vision 与 REALITY 握手。", "XR",
             "26.3.27",
-            RealityFields(),
+            [.. RealityFields(), .. FallbackFields("Upload", "上传"), .. FallbackFields("Download", "下载")],
             "xray", VlessRealityProtocol.Instance,
             BackendFeatures.MultiUser | BackendFeatures.ControlPort | BackendFeatures.Routes | BackendFeatures.Relay,
             RealityDefaults),
-        // VLESS + REALITY on Mihomo: the same fields, so a service switches between Xray and Mihomo freely.
+        // Mihomo shares the REALITY credentials and client settings, but not Xray's fallback limits.
         new("mihomo-reality", "REALITY · Mihomo 内核", "Mihomo", "VLESS + TCP + REALITY",
             "与 Xray 版本完全兼容，订阅不变，同样支持一个端口多条线路。", "XR", "1.19.34", RealityFields(),
             "mihomo", VlessRealityProtocol.Instance,
@@ -134,6 +134,16 @@ internal static class BackendDefinitionCatalog
         Field("fingerprint", "浏览器指纹", "select", required: true, defaultValue: "chrome",
             options: Fingerprints),
         FixedField("flow", "流控", "xtls-rprx-vision", "string")
+    ];
+
+    private static BackendFieldDefinition[] FallbackFields(string direction, string label) =>
+    [
+        Field($"fallback{direction}KiBps", $"{label}限速（KiB/s）", "number", min: 0, max: int.MaxValue,
+            section: "fallback", placeholder: "不限速"),
+        Field($"fallback{direction}AfterKiB", $"{label}免限速额度（KiB）", "number", min: 0, max: int.MaxValue,
+            section: "fallback", placeholder: "0"),
+        Field($"fallback{direction}BurstKiB", $"{label}突发额度（KiB）", "number", min: 0, max: int.MaxValue,
+            section: "fallback", placeholder: "默认允许 1 秒流量")
     ];
 
     private static BackendFieldDefinition[] Hysteria2Fields() =>

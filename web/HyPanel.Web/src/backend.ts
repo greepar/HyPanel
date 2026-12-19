@@ -117,6 +117,8 @@ export function payloadFor(form: ServiceForm, definition: BackendDefinition): Se
       if (field.min != null && value < field.min) throw new Error(`${field.label}不能小于 ${field.min}。`)
       if (field.max != null && value > field.max) throw new Error(`${field.label}不能大于 ${field.max}。`)
       if (field.min != null && field.max != null && !Number.isInteger(value)) throw new Error(`${field.label}必须是整数。`)
+      // Older Agents reject unknown fields, even if their value disables the option.
+      if (field.section === 'fallback' && value === 0) continue
       config[field.configKey] = value
       continue
     }

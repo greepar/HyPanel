@@ -2711,6 +2711,8 @@ function ServiceEditor({
         <input
           required={field.required}
           type={field.kind === "number" ? "number" : "text"}
+          min={field.min ?? undefined}
+          max={field.max ?? undefined}
           className={field.generate ? "mono" : undefined}
           value={form.values[field.key] ?? ""}
           placeholder={field.placeholder ?? undefined}
@@ -2746,8 +2748,18 @@ function ServiceEditor({
   const keyFields = new Set(["realityPrivateKey", "realityPublicKey", "shortId", "authPassword", "serverKey"]);
   const advancedKeys = new Set(["listenHost"]);
   const portField = definition.fields.find((field) => field.key === "listenPort");
+  const fallbackFields = definition.fields.filter((field) => field.section === "fallback");
+  const fallbackSummary = [
+    ["上传", form.values.fallbackUploadKiBps],
+    ["下载", form.values.fallbackDownloadKiBps],
+  ].filter(([, rate]) => Number(rate) > 0).map(([label, rate]) => `${label} ${rate} KiB/s`).join(" · ");
+  const clearFallback = () => {
+    const values = { ...form.values };
+    for (const field of fallbackFields) delete values[field.key];
+    setForm({ ...form, values });
+  };
   const primaryFields = definition.fields.filter(
-    (field) => field !== portField && !keyFields.has(field.key) && !advancedKeys.has(field.key) && field.kind !== "fixed",
+    (field) => field !== portField && field.section !== "fallback" && !keyFields.has(field.key) && !advancedKeys.has(field.key) && field.kind !== "fixed",
   );
   const secretFields = definition.fields.filter((field) => keyFields.has(field.key));
   const multiRoute = definition.features.includes("routes");
@@ -2820,6 +2832,24 @@ function ServiceEditor({
             {portField && renderField(portField)}
             {primaryFields.map(renderField)}
           </div>
+          {fallbackFields.length > 0 ? (
+            <details className="editor-disclosure">
+              <summary>
+                <span>REALITY 回落限速</span>
+                <small>{fallbackSummary || "不限速"}</small>
+              </summary>
+              <p className="field-help">
+                仅限制未通过 REALITY 认证的回落连接，每条连接单独计速。上传指发往伪装目标，下载指返回客户端。<br />
+                限速留空或填 0 表示不限速。超过免限速额度后开始限速，突发额度默认等于一秒的流量。
+              </p>
+              <div className="editor-grid">{fallbackFields.map(renderField)}</div>
+              {fallbackFields.some((field) => form.values[field.key]) && (
+                <button className="button button-secondary" type="button" onClick={clearFallback}>清空回落限速</button>
+              )}
+            </details>
+          ) : fallbackSummary && (
+            <p className="field-help">当前内核不支持 REALITY 回落限速，保存后将清除限速设置。</p>
+          )}
           {secretFields.length > 0 && (
             <details className="editor-disclosure">
               <summary>

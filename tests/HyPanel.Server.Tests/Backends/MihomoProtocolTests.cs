@@ -48,7 +48,12 @@ public sealed class MihomoProtocolTests
         var xray = BackendDefinitionCatalog.All.Single(item => item.BackendType == "xray");
 
         Assert.AreSame(xray.ServiceProtocol, reality.ServiceProtocol, "services switch between Xray and Mihomo");
-        CollectionAssert.AreEqual(xray.Fields.Select(item => item.Key).ToArray(), reality.Fields.Select(item => item.Key).ToArray());
+        CollectionAssert.AreEqual(xray.Fields.Where(item => item.Section != "fallback").Select(item => item.Key).ToArray(),
+            reality.Fields.Select(item => item.Key).ToArray());
+        CollectionAssert.AreEquivalent(new[] { "fallbackUploadKiBps", "fallbackUploadAfterKiB", "fallbackUploadBurstKiB",
+                "fallbackDownloadKiBps", "fallbackDownloadAfterKiB", "fallbackDownloadBurstKiB" },
+            xray.Fields.Where(item => item.Section == "fallback" && !item.Required && item.Kind == "number")
+                .Select(item => item.Key).ToArray());
         Assert.IsTrue(new[] { "mihomo-reality", "mihomo-anytls", "mihomo-ss2022" }.All(type => BackendDefinitionCatalog.Has(type, BackendFeatures.Routes)));
         Assert.AreEqual("mihomo", HyPanel.Server.Releases.BackendArtifactCatalog.BinarySource("mihomo-anytls"));
         Assert.IsTrue(BackendDefinitionCatalog.Has("mihomo-anytls", BackendFeatures.Certificate));

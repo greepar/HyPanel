@@ -48,7 +48,7 @@ Mihomo 内核的协议都继承 `MihomoEngineProvider<TConfig>`，用 Mihomo 的
 
 | 后端类型 | 协议 | 说明 |
 | --- | --- | --- |
-| `mihomo-reality` | VLESS + Vision + REALITY | 字段与 `xray` 相同，服务可以在 Xray 和 Mihomo 之间切换，订阅不变；握手目标总是直连（`reality-config.proxy: DIRECT`），与 Xray 一致 |
+| `mihomo-reality` | VLESS + Vision + REALITY | 与 `xray` 共用客户端设置，切换内核时订阅不变；仅 Xray 支持回落限速。握手目标总是直连（`reality-config.proxy: DIRECT`） |
 | `mihomo-anytls` | AnyTLS | 需要上传或节点本地路径的证书（Mihomo 不能自己申请 ACME）；每个用户用自己的凭据作密码 |
 | `mihomo-ss2022` | Shadowsocks 2022 + sing-mux | `2022-blake3-aes-128-gcm`，TCP 与 UDP 同端口；客户端密码是「服务端密钥:用户密钥」，用户密钥由凭据派生（`Shadowsocks2022.UserKey`）；订阅开启 h2mux，服务端自动接受 |
 

@@ -290,6 +290,28 @@ public sealed class SqliteServerRepositoryTests
     }
 
     [TestMethod]
+    public async Task RealityFallbackLimits_ProtectOldAgentsAndRejectUnsupportedSettings()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        var node = Guid.NewGuid();
+        var agent = await CreateAgentAsync(fixture, node, "limit-token", "limit-secret");
+        const string limits = """{"fallbackDownloadKiBps":16,"fallbackDownloadAfterKiB":4}""";
+        Task<string?> Check(string config, string backend = "xray", string version = "26.11.9") =>
+            AdminServicesEndpoints.AgentSupportError(node, backend, version, config, fixture.Repository, CancellationToken.None);
+
+        Assert.IsTrue(await fixture.Repository.TryUpdateAgentSyncAsync(agent, "0.5.43", "linux-x64", 0, null, [], [], CancellationToken.None));
+        Assert.IsNull(await Check("{}"));
+        StringAssert.Contains(await Check(limits), "0.5.44");
+        Assert.IsTrue(await fixture.Repository.TryUpdateAgentSyncAsync(agent, "0.5.44", "linux-x64", 0, null, [], [], CancellationToken.None));
+        Assert.IsNull(await Check(limits));
+        StringAssert.Contains(await Check(limits, "mihomo-reality"), "Xray REALITY");
+        StringAssert.Contains(await Check(limits, version: "25.6.7"), "25.6.8");
+        StringAssert.Contains(await Check("""{"fallbackDownloadBurstKiB":5}"""), "先设置");
+        StringAssert.Contains(await Check("""{"fallbackUploadKiBps":32,"fallbackUploadBurstKiB":8}"""), "突发额度");
+        StringAssert.Contains(await Check("""{"fallbackUploadKiBps":1.5}"""), "整数");
+    }
+
+    [TestMethod]
     public void UpstreamProxyError_AllowsRoutesOnlyOnReality()
     {
         const string config = "{\"routes\":[{\"id\":\"6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b\",\"name\":\"a\"}]}";

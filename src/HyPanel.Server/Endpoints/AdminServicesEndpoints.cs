@@ -82,22 +82,45 @@ internal static class AdminServicesEndpoints
     /// <summary>Older Agents reject the unknown <c>ipv4Only</c> config key, so the service would stop applying.</summary>
     internal const string Ipv4OnlyMinimumAgentVersion = "0.5.36";
 
+    internal const string FallbackLimitsMinimumAgentVersion = "0.5.44";
 
     /// <summary>
-    /// Refuses a backend or extra lines on a node whose Agent is too old to run them, instead of saving a service the
-    /// node would stop.
+    /// Refuses options that the node's Agent would reject before replacing a working service.
     /// </summary>
-    internal static async Task<string?> AgentSupportError(Guid nodeId, string backendType, string config,
+    internal static async Task<string?> AgentSupportError(Guid nodeId, string backendType, string backendVersion, string config,
         SqliteServerRepository repository, CancellationToken ct)
     {
-        var needs = new List<(string Version, string Feature)>(3);
+        var needs = new List<(string Version, string Feature)>(4);
         if (BackendDefinitionCatalog.TryGet(backendType, out var definition) && definition.MinimumAgentVersion is { } backendMinimum)
             needs.Add((backendMinimum, definition.DisplayName));
-        if (ServiceRoute.Parse(config).Count > 0) needs.Add((RoutesMinimumAgentVersion, "多条线路"));
-        if (WantsIpv4Only(config)) needs.Add((Ipv4OnlyMinimumAgentVersion, "禁用 IPv6 出口"));
+        using var document = JsonDocument.Parse(config);
+        var root = document.RootElement;
+        if (ServiceRoute.TryParse(root, out var routes, out _) && routes.Count > 0)
+            needs.Add((RoutesMinimumAgentVersion, "多条线路"));
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("ipv4Only", out var ipv4Only)
+            && ipv4Only.ValueKind == JsonValueKind.True) needs.Add((Ipv4OnlyMinimumAgentVersion, "禁用 IPv6 出口"));
+        var hasLimits = false;
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!property.Name.StartsWith("fallback", StringComparison.OrdinalIgnoreCase)) continue;
+                if (definition is null || !definition.Fields.Any(field => field.Section == "fallback" && field.Key == property.Name))
+                    return "当前内核不支持该回落限速设置，请使用 Xray REALITY。";
+                hasLimits = true;
+            }
+        }
+        if (hasLimits)
+        {
+            if (FallbackError(root) is { } error) return error;
+            if (!RealityFallback.IsSupported(backendVersion))
+                return $"REALITY 回落限速需要 Xray {RealityFallback.MinimumXrayVersion} 或更新版本，请先更新内核。";
+            needs.Add((FallbackLimitsMinimumAgentVersion, "REALITY 回落限速"));
+        }
         if (needs.Count == 0) return null;
         var version = await repository.GetNodeAgentVersionAsync(nodeId, ct);
-        if (version is null || !SemanticVersion.TryParse(version, out var current)) return null;
+        if (!SemanticVersion.TryParse(version, out var current))
+            return hasLimits ? "请先等待节点上报 Agent 版本，再设置 REALITY 回落限速。" : null;
         foreach (var (required, feature) in needs)
         {
             if (SemanticVersion.TryParse(required, out var minimum) && current.CompareTo(minimum) < 0)
@@ -106,18 +129,24 @@ internal static class AdminServicesEndpoints
         return null;
     }
 
-    private static bool WantsIpv4Only(string config)
+    private static string? FallbackError(JsonElement root)
     {
-        try
+        int Read(string key)
         {
-            using var json = JsonDocument.Parse(config);
-            return json.RootElement.ValueKind == JsonValueKind.Object
-                   && json.RootElement.TryGetProperty("ipv4Only", out var value) && value.ValueKind == JsonValueKind.True;
+            if (!root.TryGetProperty(key, out var value)) return 0;
+            return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) ? number : -1;
         }
-        catch (JsonException)
+        foreach (var (prefix, label) in new[] { ("fallbackUpload", "上传"), ("fallbackDownload", "下载") })
         {
-            return false;
+            var rate = Read(prefix + "KiBps");
+            var after = Read(prefix + "AfterKiB");
+            var burst = Read(prefix + "BurstKiB");
+            if (RealityFallback.IsValid(rate, after, burst)) continue;
+            if (rate < 0 || after < 0 || burst < 0) return $"回落{label}限速和额度必须是 0 到 {int.MaxValue} 之间的整数。";
+            if (rate == 0) return $"请先设置回落{label}限速，或清空该方向的额度。";
+            return $"回落{label}突发额度不能小于每秒限速值，留空使用默认值。";
         }
+        return null;
     }
 
     private static IResult InvalidConfig(string message) =>
@@ -204,7 +233,7 @@ internal static class AdminServicesEndpoints
             !await HasValidRelayAsync(nodeId, Guid.Empty, backendType, configJson, repository, cancellationToken))
             return Results.BadRequest();
         if (UpstreamProxyError(configJson, backendType) is { } createProxyError) return InvalidConfig(createProxyError);
-        if (await AgentSupportError(nodeId, backendType, configJson, repository, cancellationToken) is { } createAgentError)
+        if (await AgentSupportError(nodeId, backendType, version, configJson, repository, cancellationToken) is { } createAgentError)
             return InvalidConfig(createAgentError);
         if (ServicePortConflicts.Find(new(Guid.NewGuid(), nodeId, name, backendType, true, configJson),
                 await repository.GetServiceBindingSourcesAsync(cancellationToken)) is { } conflict)
@@ -249,7 +278,7 @@ internal static class AdminServicesEndpoints
             !await HasValidRelayAsync(nodeId, serviceId, backendType, configJson, repository, cancellationToken))
             return Results.BadRequest();
         if (UpstreamProxyError(configJson, backendType) is { } updateProxyError) return InvalidConfig(updateProxyError);
-        if (await AgentSupportError(nodeId, backendType, configJson, repository, cancellationToken) is { } updateAgentError)
+        if (await AgentSupportError(nodeId, backendType, version, configJson, repository, cancellationToken) is { } updateAgentError)
             return InvalidConfig(updateAgentError);
         if (ServicePortConflicts.Find(new(serviceId, nodeId, name, backendType, request.Enabled, configJson),
                 await repository.GetServiceBindingSourcesAsync(cancellationToken)) is { } conflict)

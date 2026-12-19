@@ -46,6 +46,13 @@ internal sealed class XrayConfig : IXrayServiceConfig
 
     public string? Fingerprint { get; init; }
 
+    public int FallbackUploadKiBps { get; init; }
+    public int FallbackUploadAfterKiB { get; init; }
+    public int FallbackUploadBurstKiB { get; init; }
+    public int FallbackDownloadKiBps { get; init; }
+    public int FallbackDownloadAfterKiB { get; init; }
+    public int FallbackDownloadBurstKiB { get; init; }
+
     /// <summary>Node whose Agent forwards <see cref="RelayPort"/> to this service; only that Agent acts on it.</summary>
     public Guid? RelayNodeId { get; init; }
 

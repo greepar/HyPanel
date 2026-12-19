@@ -97,6 +97,16 @@ internal sealed class XrayRealitySettings
     public required string[] ServerNames { get; init; }
     public required string PrivateKey { get; init; }
     public required string[] ShortIds { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public XrayFallbackLimit? LimitFallbackUpload { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public XrayFallbackLimit? LimitFallbackDownload { get; init; }
+}
+
+internal sealed record XrayFallbackLimit(long BytesPerSec, long AfterBytes, long BurstBytesPerSec)
+{
+    public static XrayFallbackLimit? FromKiB(int rate, int after, int burst) =>
+        rate == 0 ? null : new(rate * 1024L, after * 1024L, burst * 1024L);
 }
 
 internal sealed class XrayOutbound

@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HyPanel.Shared.Contracts;
+using HyPanel.Shared.Networking;
 
 namespace HyPanel.Agent.Backends.Xray;
 
@@ -25,7 +26,11 @@ internal sealed class XrayProvider(TimeProvider timeProvider) : XrayEngineProvid
         RealityValidation.IsShortId(config.ShortId) &&
         IsDnsHostname(config.ServerName) &&
         RealityValidation.IsDestination(config.Destination) &&
-        RealityValidation.IsFingerprint(config.Fingerprint);
+        RealityValidation.IsFingerprint(config.Fingerprint) &&
+        ((config.FallbackUploadKiBps == 0 && config.FallbackDownloadKiBps == 0) ||
+            RealityFallback.IsSupported(desiredState.BackendVersion)) &&
+        RealityFallback.IsValid(config.FallbackUploadKiBps, config.FallbackUploadAfterKiB, config.FallbackUploadBurstKiB) &&
+        RealityFallback.IsValid(config.FallbackDownloadKiBps, config.FallbackDownloadAfterKiB, config.FallbackDownloadBurstKiB);
 
     protected override JsonNode BuildInbound(XrayConfig config, IReadOnlyList<XrayClientIdentity> clients,
         ServiceDesiredState desiredState) => ToNode(new XrayInbound
@@ -52,7 +57,11 @@ internal sealed class XrayProvider(TimeProvider timeProvider) : XrayEngineProvid
                 Xver = 0,
                 ServerNames = [config.ServerName!],
                 PrivateKey = config.RealityPrivateKey!,
-                ShortIds = [config.ShortId!]
+                ShortIds = [config.ShortId!],
+                LimitFallbackUpload = XrayFallbackLimit.FromKiB(config.FallbackUploadKiBps,
+                    config.FallbackUploadAfterKiB, config.FallbackUploadBurstKiB),
+                LimitFallbackDownload = XrayFallbackLimit.FromKiB(config.FallbackDownloadKiBps,
+                    config.FallbackDownloadAfterKiB, config.FallbackDownloadBurstKiB)
             }
         }
     }, XrayRuntimeJsonSerializerContext.Default.XrayInbound);

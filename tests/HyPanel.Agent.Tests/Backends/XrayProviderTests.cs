@@ -158,6 +158,8 @@ public sealed class XrayProviderTests
         Assert.AreEqual("www.example.com", reality.GetProperty("serverNames")[0].GetString());
         Assert.AreEqual(PrivateKey, reality.GetProperty("privateKey").GetString());
         Assert.AreEqual("a1b2", reality.GetProperty("shortIds")[0].GetString());
+        Assert.IsFalse(reality.TryGetProperty("limitFallbackUpload", out _));
+        Assert.IsFalse(reality.TryGetProperty("limitFallbackDownload", out _));
         Assert.IsFalse(Encoding.UTF8.GetString(rendered.Content.Span).Contains(PublicKey, StringComparison.Ordinal));
         Assert.AreEqual(Convert.ToHexString(SHA256.HashData(rendered.Content.Span)).ToLowerInvariant(), rendered.Sha256);
         Assert.AreEqual("freedom", root.GetProperty("outbounds")[0].GetProperty("protocol").GetString());
@@ -165,6 +167,63 @@ public sealed class XrayProviderTests
         Assert.AreEqual("blackhole", root.GetProperty("outbounds")[1].GetProperty("protocol").GetString());
         Assert.AreEqual("blocked", root.GetProperty("outbounds")[1].GetProperty("tag").GetString());
     }
+
+    [TestMethod]
+    public async Task RealityFallbackLimits_RenderBothDirectionsInBytes()
+    {
+        var desired = WithFallback("""
+            "fallbackUploadKiBps":8,"fallbackUploadAfterKiB":16,"fallbackUploadBurstKiB":32,
+            "fallbackDownloadKiBps":64,"fallbackDownloadAfterKiB":4194304,"fallbackDownloadBurstKiB":128
+            """);
+        using var document = JsonDocument.Parse((await provider.RenderConfigAsync(desired, CancellationToken.None)).Content);
+        var reality = document.RootElement.GetProperty("inbounds")[0].GetProperty("streamSettings").GetProperty("realitySettings");
+        var upload = reality.GetProperty("limitFallbackUpload");
+        var download = reality.GetProperty("limitFallbackDownload");
+        Assert.AreEqual(8192, upload.GetProperty("bytesPerSec").GetInt32());
+        Assert.AreEqual(16384, upload.GetProperty("afterBytes").GetInt32());
+        Assert.AreEqual(32768, upload.GetProperty("burstBytesPerSec").GetInt32());
+        Assert.AreEqual(65536, download.GetProperty("bytesPerSec").GetInt32());
+        Assert.AreEqual(4294967296L, download.GetProperty("afterBytes").GetInt64());
+        Assert.AreEqual(131072, download.GetProperty("burstBytesPerSec").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task RealityFallbackLimits_OmitDisabledUploadAndUseXrayDefaults()
+    {
+        var desired = WithFallback("\"fallbackUploadKiBps\":0,\"fallbackDownloadKiBps\":1");
+        using var document = JsonDocument.Parse((await provider.RenderConfigAsync(desired, CancellationToken.None)).Content);
+        var reality = document.RootElement.GetProperty("inbounds")[0].GetProperty("streamSettings").GetProperty("realitySettings");
+        Assert.IsFalse(reality.TryGetProperty("limitFallbackUpload", out _));
+        var download = reality.GetProperty("limitFallbackDownload");
+        Assert.AreEqual(1024, download.GetProperty("bytesPerSec").GetInt32());
+        Assert.AreEqual(0, download.GetProperty("afterBytes").GetInt32());
+        Assert.AreEqual(0, download.GetProperty("burstBytesPerSec").GetInt32());
+    }
+
+    [TestMethod]
+    [DataRow("\"fallbackUploadKiBps\":-1")]
+    [DataRow("\"fallbackDownloadKiBps\":1.5")]
+    [DataRow("\"fallbackUploadAfterKiB\":32")]
+    [DataRow("\"fallbackDownloadKiBps\":32,\"fallbackDownloadBurstKiB\":31")]
+    [DataRow("\"fallbackUploadKiBps\":32,\"fallbackUploadAfterKiB\":-1")]
+    public async Task RealityFallbackLimits_RejectInvalidSettings(string fields)
+    {
+        var result = await provider.ValidateAsync(WithFallback(fields), CancellationToken.None);
+        Assert.AreEqual("invalid_config", result.ErrorCode);
+    }
+
+    [TestMethod]
+    public async Task RealityFallbackLimits_RequireCompatibleCoreOnlyWhenEnabled()
+    {
+        var desired = WithFallback("\"fallbackUploadKiBps\":32,\"fallbackUploadBurstKiB\":32");
+        Assert.IsTrue((await provider.ValidateAsync(desired, CancellationToken.None)).IsValid);
+        var old = desired with { BackendVersion = "25.6.7" };
+        Assert.AreEqual("invalid_config", (await provider.ValidateAsync(old, CancellationToken.None)).ErrorCode);
+        Assert.IsTrue((await provider.ValidateAsync(old with { ConfigJson = CreateConfigJson() }, CancellationToken.None)).IsValid);
+    }
+
+    private static ServiceDesiredState WithFallback(string fields) =>
+        CreateDesiredState(configJson: CreateConfigJson()[..^1] + "," + fields + "}") with { BackendVersion = "25.6.8" };
 
     [TestMethod]
     public async Task ValidateAsync_BoundariesAndIpv6Destination_AreAccepted()
