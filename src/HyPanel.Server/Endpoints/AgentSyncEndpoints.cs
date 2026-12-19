@@ -14,6 +14,7 @@ namespace HyPanel.Server.Endpoints;
 
 internal static class AgentSyncEndpoints
 {
+    internal const string SyncPath = "/api/agent/v1/sync";
     private const int MaximumAgentVersionLength = 128;
     private const int MaximumPlatformLength = 128;
     private const int MaximumCommandResults = 100;
@@ -25,12 +26,11 @@ internal static class AgentSyncEndpoints
 
     public static void Map(IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapPost("/api/agent/v1/sync", SyncAsync);
+        endpoints.MapPost(SyncPath, SyncAsync);
     }
 
     private static async Task<IResult> SyncAsync(
         HttpRequest httpRequest,
-        AgentSyncRequest request,
         AgentAuthentication authentication,
         SqliteServerRepository repository,
         BackendArtifactCatalog backendArtifactCatalog,
@@ -52,8 +52,21 @@ internal static class AgentSyncEndpoints
                 : Results.Unauthorized();
         }
 
+        // Authenticate before consuming (and potentially decompressing) any request body.
+        if (!httpRequest.HasJsonContentType() || httpRequest.Headers.ContentEncoding.Count != 0)
+            return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+        AgentSyncRequest? request;
+        try
+        {
+            request = await httpRequest.ReadFromJsonAsync(HyPanelJsonSerializerContext.Default.AgentSyncRequest,
+                cancellationToken);
+        }
+        catch (Exception error) when (error is JsonException or InvalidDataException)
+        {
+            return Results.BadRequest();
+        }
         var nowUtc = timeProvider.GetUtcNow();
-        if (!IsValidRequest(request, nowUtc))
+        if (request is null || !IsValidRequest(request, nowUtc))
         {
             return Results.BadRequest();
         }
@@ -170,7 +183,9 @@ internal static class AgentSyncEndpoints
             await repository.GetPortRelaysAsync(agent.NodeId, cancellationToken),
             logCursors,
             acmeChallenges.For(agent.NodeId),
-            proxyTests.For(agent.NodeId));
+            proxyTests.For(agent.NodeId),
+            AcceptsGzip: true,
+            IdleSyncIntervalSeconds: 2 * SyncIntervalSeconds);
         return Results.Json(response, HyPanelJsonSerializerContext.Default.AgentSyncResponse);
     }
 

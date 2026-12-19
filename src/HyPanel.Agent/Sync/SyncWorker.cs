@@ -1,12 +1,9 @@
-using System.Net;
-using System.Net.Http.Headers;
 using System.Text.Json;
 using HyPanel.Agent.Backends.Infrastructure;
 using HyPanel.Agent.Networking;
 using HyPanel.Agent.Reconciliation;
 using HyPanel.Agent.Updates;
 using HyPanel.Shared.Contracts;
-using HyPanel.Shared.Serialization;
 
 namespace HyPanel.Agent;
 
@@ -36,15 +33,12 @@ public sealed class SyncWorker(
     TimeProvider timeProvider,
     IHostApplicationLifetime applicationLifetime) : BackgroundService
 {
-    private static readonly Uri SyncPath = new("/api/agent/v1/sync", UriKind.Relative);
+    private readonly AgentSyncClient panel = new(httpClient, timeProvider);
     private const int DefaultIntervalSeconds = 8;
     private const int MaxRecentCommands = 1024;
     private const int CredentialRejectedRetrySeconds = 300;
     internal const string RevokedMarkerFileName = "revoked";
-    private static readonly TimeSpan SyncRequestTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PanelMoveRetryDelay = TimeSpan.FromMinutes(10);
-    private static readonly Uri WatchPath = new("/api/agent/v1/watch", UriKind.Relative);
-    private static readonly TimeSpan WatchRequestTimeout = TimeSpan.FromSeconds(45);
     /// <summary>New backend output syncs early, but not more often than this.</summary>
     private static readonly TimeSpan LogSyncMinimumGap = TimeSpan.FromSeconds(2);
     /// <summary>After applying a change, report the resulting service status this soon instead of a full interval later.</summary>
@@ -63,7 +57,8 @@ public sealed class SyncWorker(
     // Early wake-ups of the sync loop: the Panel's watch says something changed, or a backend wrote output.
     private readonly SemaphoreSlim wake = new(0, 1);
     private volatile bool logsPending;
-    private AgentCredentials? watchCredentials;
+    private volatile AgentCredentials? healthyWatch;
+    private volatile AgentCredentials? watchCredentials;
     private long lastSeenRevision = -1;
     private TaskCompletionSource syncCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -102,6 +97,7 @@ public sealed class SyncWorker(
         }
 
         var backoffSeconds = 0;
+        var regularTick = false;
         processSupervisor.LogWritten += OnLogWritten;
         watchCredentials = credentials;
         _ = Task.Run(() => WatchLoopAsync(stoppingToken), CancellationToken.None);
@@ -118,8 +114,18 @@ public sealed class SyncWorker(
                 var sendLogs = panelTakesLogs || timeProvider.GetUtcNow() >= nextLogProbe;
                 logsPending = false;
                 var logs = sendLogs ? await CollectLogsAsync(stoppingToken) : null;
-                var response = await SyncAsync(credentials, state.AppliedRevision, WithPortHoppingErrors(reconciler.GetRuntimeStates()),
+                var request = await BuildRequestAsync(state.AppliedRevision, WithPortHoppingErrors(reconciler.GetRuntimeStates()),
                     pendingUsageBatches, pendingResults, updateReport, stoppingToken, logs);
+                // Local health checks and traffic collection still run every tick. A watch notification,
+                // a log or a completed proxy test interrupts either wait and forces the next sync.
+                var remaining = regularTick && healthyWatch == credentials ? panel.IdleDelay(request) : TimeSpan.Zero;
+                if (remaining > TimeSpan.Zero)
+                {
+                    regularTick = false;
+                    await WaitForWakeAsync(remaining, stoppingToken);
+                    continue;
+                }
+                var response = await panel.SyncAsync(credentials, request, stoppingToken);
                 lastSeenRevision = response.DesiredRevision;
                 if (logs is not null) AcceptLogCursors(response.LogCursors);
                 var reportSoon = false;
@@ -232,12 +238,17 @@ public sealed class SyncWorker(
             var jitterMilliseconds = Random.Shared.Next(0, 1001);
             var delay = TimeSpan.FromSeconds(nextDelaySeconds) + TimeSpan.FromMilliseconds(jitterMilliseconds);
             // A healthy link wakes early for Panel changes and new output; a failing one keeps its backoff.
-            if (backoffSeconds == 0) await WaitForWakeAsync(delay, stoppingToken);
+            regularTick = false;
+            if (backoffSeconds == 0)
+            {
+                var woke = await WaitForWakeAsync(delay, stoppingToken);
+                regularTick = !woke && nextDelaySeconds == DefaultIntervalSeconds;
+            }
             else await Task.Delay(delay, timeProvider, stoppingToken);
         }
     }
 
-    private async Task WaitForWakeAsync(TimeSpan delay, CancellationToken cancellationToken)
+    private async Task<bool> WaitForWakeAsync(TimeSpan delay, CancellationToken cancellationToken)
     {
         var started = timeProvider.GetUtcNow();
         try
@@ -247,9 +258,9 @@ public sealed class SyncWorker(
                 wake.Wait(0);
                 // Output already waiting: sync after the minimum gap rather than the full interval.
                 await Task.Delay(delay < LogSyncMinimumGap ? delay : LogSyncMinimumGap, timeProvider, cancellationToken);
-                return;
+                return true;
             }
-            if (!await wake.WaitAsync(delay, cancellationToken)) return;
+            if (!await wake.WaitAsync(delay, cancellationToken)) return false;
             var elapsed = timeProvider.GetUtcNow() - started;
             // Wake-ups from output are spaced out; a Panel change goes right away (logsPending stays false for it).
             if (logsPending && elapsed < LogSyncMinimumGap)
@@ -258,6 +269,7 @@ public sealed class SyncWorker(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+        return true;
     }
 
     private void Wake()
@@ -278,6 +290,14 @@ public sealed class SyncWorker(
         Wake();
     }
 
+    private void WatchLost()
+    {
+        if (healthyWatch is null) return;
+        healthyWatch = null;
+        // Interrupt a deferred heartbeat once, without turning repeated watch failures into extra syncs.
+        Wake();
+    }
+
     /// <summary>
     /// Holds a long-poll open with the Panel; when it reports a change (an admin saved something), the sync loop runs
     /// at once instead of waiting out its interval. A Panel without the endpoint is asked again every 10 minutes.
@@ -290,14 +310,21 @@ public sealed class SyncWorker(
             var delay = TimeSpan.Zero;
             try
             {
-                var waitForSync = syncCompleted.Task;
                 if (watchCredentials is { } credentials && lastSeenRevision >= 0)
                 {
-                    var changed = await WatchOnceAsync(credentials, lastSeenRevision, stoppingToken);
+                    var changed = await panel.WatchAsync(credentials, lastSeenRevision, stoppingToken);
+                    // The previous Panel's long poll may still have been in flight during a move.
+                    if (watchCredentials != credentials) continue;
                     failures = 0;
-                    if (changed is null) delay = PanelMoveRetryDelay;
-                    else if (changed.Value)
+                    if (changed is null)
                     {
+                        WatchLost();
+                        delay = PanelMoveRetryDelay;
+                    }
+                    else healthyWatch = credentials;
+                    if (changed == true)
+                    {
+                        var waitForSync = syncCompleted.Task;
                         Wake();
                         // Watch again only after that sync, or a stale revision would return at once in a loop.
                         await waitForSync.WaitAsync(TimeSpan.FromSeconds(30), timeProvider, stoppingToken)
@@ -312,6 +339,7 @@ public sealed class SyncWorker(
             }
             catch (Exception exception)
             {
+                WatchLost();
                 failures++;
                 delay = TimeSpan.FromSeconds(Math.Min(60, 2 << Math.Min(failures, 5)));
                 logger.LogDebug(exception, "Panel watch failed; retrying.");
@@ -328,22 +356,6 @@ public sealed class SyncWorker(
                 return;
             }
         }
-    }
-
-    /// <summary>True when the Panel has news, false when the wait ran out, null when the Panel has no watch endpoint.</summary>
-    private async Task<bool?> WatchOnceAsync(AgentCredentials credentials, long revision, CancellationToken cancellationToken)
-    {
-        using var message = new HttpRequestMessage(HttpMethod.Get,
-            new Uri(new Uri(credentials.PanelBaseUrl), $"{WatchPath}?revision={revision}"));
-        message.Headers.Add("X-HyPanel-Agent-Id", credentials.AgentId.ToString("D"));
-        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credentials.AgentSecret);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(WatchRequestTimeout);
-        using var response = await httpClient.SendAsync(message, timeout.Token);
-        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed) return null;
-        response.EnsureSuccessStatusCode();
-        var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
-        return JsonSerializer.Deserialize(bytes, HyPanelJsonSerializerContext.Default.AgentWatchResponse)?.Changed ?? false;
     }
 
     /// <summary>New output of every backend since the Panel's cursors, with secrets from the service config masked.</summary>
@@ -420,8 +432,9 @@ public sealed class SyncWorker(
         var candidate = credentials with { PanelBaseUrl = normalized };
         try
         {
-            await SyncAsync(candidate, appliedRevision, WithPortHoppingErrors(reconciler.GetRuntimeStates()), [], [],
+            var request = await BuildRequestAsync(appliedRevision, WithPortHoppingErrors(reconciler.GetRuntimeStates()), [], [],
                 await updateStateStore.GetReportAsync(cancellationToken), cancellationToken);
+            await panel.SyncAsync(candidate, request, cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException ||
                                           !cancellationToken.IsCancellationRequested)
@@ -446,7 +459,7 @@ public sealed class SyncWorker(
         return string.Equals(normalized, current.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) ? null : normalized;
     }
 
-    private async Task<AgentSyncResponse> SyncAsync(AgentCredentials credentials, long appliedRevision,
+    private async Task<AgentSyncRequest> BuildRequestAsync(long appliedRevision,
         IReadOnlyList<ServiceRuntimeState> services, IReadOnlyList<UsageBatch> usageBatches,
         IReadOnlyList<AgentCommandResult> results,
         AgentUpdateReport? updateReport,
@@ -463,47 +476,11 @@ public sealed class SyncWorker(
                 ExitCountryCode = exitCountries.Services.GetValueOrDefault(state.ServiceId) ?? state.ExitCountryCode,
                 RouteExitCountries = exitCountries.Routes.GetValueOrDefault(state.ServiceId)
             })];
-        var request = new AgentSyncRequest(BuildInfo.Version, BuildInfo.RuntimeIdentifier, appliedRevision,
+        return new AgentSyncRequest(BuildInfo.Version, BuildInfo.RuntimeIdentifier, appliedRevision,
             metricsCollector.Collect(), services, usageBatches, results, updateReport, publicIpv4,
             publicIpv4Resolver.CountryCode, CpuFeatures.SupportsX64V3, desired?.BackendArtifacts ?? [], publicIpv6,
             logs is null ? null : logStreamId, logs, acmeChallenges.Reports(), publicIpv4Resolver.City,
             proxyTester.Reports(), publicIpv4Resolver.Region);
-        using var message =
-            new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(credentials.PanelBaseUrl), SyncPath));
-        message.Headers.Add("X-HyPanel-Agent-Id", credentials.AgentId.ToString("D"));
-        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credentials.AgentSecret);
-        message.Content =
-            new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(request,
-                HyPanelJsonSerializerContext.Default.AgentSyncRequest));
-        message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(SyncRequestTimeout);
-        using var response = await httpClient.SendAsync(message, timeout.Token);
-        if (response.StatusCode == HttpStatusCode.Gone)
-        {
-            throw new AgentRevokedException();
-        }
-
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-        {
-            throw new AgentCredentialException();
-        }
-
-        if ((int)response.StatusCode >= 500)
-        {
-            throw new HttpRequestException($"Panel returned HTTP {(int)response.StatusCode}.");
-        }
-
-        response.EnsureSuccessStatusCode();
-        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        var syncResponse = JsonSerializer.Deserialize(bytes, HyPanelJsonSerializerContext.Default.AgentSyncResponse)
-                           ?? throw new JsonException("The sync response was empty.");
-        if (syncResponse.Commands is null || syncResponse.Commands.Any(command => !Enum.IsDefined(command.Type)))
-        {
-            throw new JsonException("The sync response contains an unknown command type.");
-        }
-
-        return syncResponse;
     }
 
     private async Task<AgentCommandStoreState> ProcessCommandsAsync(IReadOnlyList<AgentCommand> commands,
@@ -624,8 +601,6 @@ public sealed class SyncWorker(
             message.Length > 1000 ? message[..1000] + "…" : message);
 
     private static bool IsTransient(Exception exception) => exception is HttpRequestException or TaskCanceledException;
-    private sealed class AgentCredentialException : Exception;
-    private sealed class AgentRevokedException : Exception;
 
     /// <summary>Surfaces a port-hopping failure on the affected services without changing their run status.</summary>
     private IReadOnlyList<ServiceRuntimeState> WithPortHoppingErrors(IReadOnlyList<ServiceRuntimeState> states) =>

@@ -33,6 +33,7 @@ public static class Program
             options.SerializerOptions.TypeInfoResolverChain.Insert(0, HealthJsonSerializerContext.Default);
         });
         builder.Services.Configure<ForwardedHeadersOptions>(ConfigureForwardedHeaders);
+        builder.Services.AddRequestDecompression();
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<AdminTokenAuthentication>();
         builder.Services.AddSingleton<AdminAuthorization>();
@@ -121,6 +122,12 @@ public static class Program
 
         app.UseForwardedHeaders();
         app.UseRateLimiter();
+        // Only the Agent heartbeat accepts compressed uploads. The middleware also bounds the expanded
+        // stream by the server's request size limit. Other routes (including backups) keep their own formats.
+        app.UseWhen(context => context.Request.Path.Equals(AgentSyncEndpoints.SyncPath)
+                               && HttpMethods.IsPost(context.Request.Method)
+                               && string.Equals(context.Request.Headers.ContentEncoding, "gzip", StringComparison.OrdinalIgnoreCase),
+            branch => branch.UseRequestDecompression());
         app.UseAdminChangeSignal();
 
         _ = app.Services.GetRequiredService<AdminTokenAuthentication>();

@@ -32,7 +32,10 @@ public sealed record AgentSyncResponse(
     IReadOnlyList<PortRelayRule>? Relays = null,
     IReadOnlyList<ServiceLogCursor>? LogCursors = null,
     IReadOnlyList<AcmeChallengeAssignment>? AcmeChallenges = null,
-    IReadOnlyList<ProxyTestRequest>? ProxyTests = null);
+    IReadOnlyList<ProxyTestRequest>? ProxyTests = null,
+    // Older panels omit both: keep sending plain JSON on every tick until the panel opts in.
+    bool AcceptsGzip = false,
+    int IdleSyncIntervalSeconds = 0);
 
 /// <summary>
 /// An upstream proxy the admin wants checked from this node before saving it: the Agent looks up its own address
