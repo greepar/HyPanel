@@ -17,7 +17,7 @@ public sealed class AgentUpdater(
     AgentUpdateStateStore stateStore,
     BackendProcessSupervisor processSupervisor,
     ServiceReconciler? reconciler,
-    IHostApplicationLifetime applicationLifetime)
+    Action stopApplication)
 {
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan SelfTestTimeout = TimeSpan.FromSeconds(20);
@@ -260,7 +260,7 @@ public sealed class AgentUpdater(
                 _ = Process.Start(new ProcessStartInfo(helperPath, arguments) { UseShellExecute = false })
                     ?? throw new InvalidOperationException("update_helper_start_failed");
                 Environment.ExitCode = 0;
-                applicationLifetime.StopApplication();
+                stopApplication();
                 return;
             }
 

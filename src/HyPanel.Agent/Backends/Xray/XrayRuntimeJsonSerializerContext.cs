@@ -186,18 +186,3 @@ internal sealed class XrayTlsSettings
 {
     public required string ServerName { get; init; }
 }
-
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
-[JsonSerializable(typeof(XrayStatsQueryResult))]
-internal sealed partial class XrayStatsJsonSerializerContext : JsonSerializerContext;
-
-internal sealed class XrayStatsQueryResult
-{
-    public XrayStat[]? Stat { get; init; }
-}
-
-internal sealed class XrayStat
-{
-    public string? Name { get; init; }
-    public long Value { get; init; }
-}

@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using HyPanel.Shared.Contracts;
 
 namespace HyPanel.Agent.Backends.Infrastructure;
@@ -9,10 +8,6 @@ public sealed record BackendInstanceMetadata(
     string ConfigFileName,
     string ConfigSha256,
     DateTimeOffset UpdatedAt);
-
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, UseStringEnumConverter = true)]
-[JsonSerializable(typeof(BackendInstanceMetadata))]
-internal sealed partial class BackendInfrastructureJsonSerializerContext : JsonSerializerContext;
 
 public sealed class BackendInstanceStore(AgentEnrollmentOptions options)
 {
@@ -29,7 +24,7 @@ public sealed class BackendInstanceStore(AgentEnrollmentOptions options)
         {
             var bytes = await File.ReadAllBytesAsync(metadata, cancellationToken);
             return JsonSerializer.Deserialize(bytes,
-                       BackendInfrastructureJsonSerializerContext.Default.BackendInstanceMetadata)
+                       AgentSyncJsonSerializerContext.Default.BackendInstanceMetadata)
                    ?? throw new JsonException("Service desired-state metadata is empty.");
         }
         catch (JsonException)
@@ -139,7 +134,7 @@ public sealed class BackendInstanceStore(AgentEnrollmentOptions options)
                 if (File.Exists(snapshot))
                 {
                     var value = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(snapshot, cancellationToken),
-                        BackendInfrastructureJsonSerializerContext.Default.BackendInstanceMetadata);
+                        AgentSyncJsonSerializerContext.Default.BackendInstanceMetadata);
                     if (value?.DesiredState.TlsCertificate is { } previous) keep.Add(previous.Fingerprint);
                 }
                 else if (Directory.Exists(Path.Combine(serviceDirectory, "tls")))
@@ -183,7 +178,7 @@ public sealed class BackendInstanceStore(AgentEnrollmentOptions options)
         if (!File.Exists(snapshotMetadataPath)) return false;
         var bytes = await File.ReadAllBytesAsync(snapshotMetadataPath, cancellationToken);
         var metadata = JsonSerializer.Deserialize(bytes,
-            BackendInfrastructureJsonSerializerContext.Default.BackendInstanceMetadata);
+            AgentSyncJsonSerializerContext.Default.BackendInstanceMetadata);
         if (metadata is null || !IsSafeFileName(metadata.ConfigFileName)) return false;
         var snapshotConfig = ManagedPath(snapshot, metadata.ConfigFileName);
         if (!File.Exists(snapshotConfig)) return false;
@@ -214,7 +209,7 @@ public sealed class BackendInstanceStore(AgentEnrollmentOptions options)
         CancellationToken cancellationToken) =>
         await WriteAtomicAsync(directory, MetadataFileName,
             JsonSerializer.SerializeToUtf8Bytes(metadata,
-                BackendInfrastructureJsonSerializerContext.Default.BackendInstanceMetadata), cancellationToken);
+                AgentSyncJsonSerializerContext.Default.BackendInstanceMetadata), cancellationToken);
 
     private static async Task WriteAtomicAsync(string directory, string name, ReadOnlyMemory<byte> content,
         CancellationToken cancellationToken)

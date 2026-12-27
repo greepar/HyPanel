@@ -16,7 +16,12 @@ internal sealed partial class MihomoJsonSerializerContext : JsonSerializerContex
 /// <summary>Response of Mihomo's <c>GET /connections</c>: process totals and the connections open right now.</summary>
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(MihomoConnections))]
+[JsonSerializable(typeof(MihomoProcessTotals))]
 internal sealed partial class MihomoApiJsonSerializerContext : JsonSerializerContext;
+
+// Ignore the connections array altogether when a dedicated process has exactly one user.
+internal sealed record MihomoProcessTotals([property: JsonRequired] long UploadTotal,
+    [property: JsonRequired] long DownloadTotal);
 
 internal sealed class MihomoConnections
 {

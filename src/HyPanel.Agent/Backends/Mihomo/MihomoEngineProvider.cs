@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 using HyPanel.Shared.Contracts;
 using HyPanel.Shared.Networking;
 using HyPanel.Agent.Backends.Xray;
@@ -29,6 +30,8 @@ internal abstract class MihomoEngineProvider<TConfig>(HttpClient? httpClient, Ti
     private readonly ConcurrentDictionary<Guid, MihomoConnectionWatcher> watchers = new();
 
     public abstract string BackendType { get; }
+
+    public bool CanProbeWithoutExecution => true;
 
     public BackendCapabilities Capabilities =>
         BackendCapabilities.MultiUser |
@@ -173,7 +176,23 @@ internal abstract class MihomoEngineProvider<TConfig>(HttpClient? httpClient, Ti
         CancellationToken cancellationToken)
     {
         var desired = instance.DesiredState;
-        if (desired.ControlPort is not { } port || desired.Users is not { Count: > 0 } users) return [];
+        if (desired.ControlPort is not { } port || desired.Users is not { Count: > 0 } users)
+        {
+            StopWatcher(desired.ServiceId);
+            return [];
+        }
+        var secret = ApiSecret(desired);
+        if (users.Count == 1)
+        {
+            // Each service has its own process. All lines therefore belong to this one user, including
+            // short connections that opened and closed entirely between two accounting polls.
+            StopWatcher(desired.ServiceId);
+            var total = await PollAsync(port, secret, MihomoApiJsonSerializerContext.Default.MihomoProcessTotals,
+                cancellationToken);
+            return total is { UploadTotal: >= 0, DownloadTotal: >= 0 }
+                ? [new BackendUserTraffic(users[0].UserId, total.UploadTotal, total.DownloadTotal, timeProvider.GetUtcNow())]
+                : [];
+        }
         // A user's lines all count for the user.
         var routeIds = TryParse(desired.ConfigJson, out var config)
             ? config.Routes?.OfType<XrayRouteConfig>().Select(route => route.Id).ToArray() ?? []
@@ -185,10 +204,11 @@ internal abstract class MihomoEngineProvider<TConfig>(HttpClient? httpClient, Ti
             foreach (var route in routeIds) byName[ServiceRoute.UserTag(user.UserId, route)] = user.UserId;
         }
 
-        var watcher = Watcher(desired.ServiceId, port, ApiSecret(desired));
+        var watcher = Watcher(desired.ServiceId, port, secret);
         watcher.Want(byName, users.Select(user => user.UserId).ToHashSet());
         // The stream does the counting; poll once only while it is not delivering (just started, or reconnecting).
-        var totals = watcher.Observe(watcher.IsStreaming ? null : await PollAsync(port, watcher.Secret, cancellationToken));
+        var totals = watcher.Observe(watcher.IsStreaming ? null : await PollAsync(port, watcher.Secret,
+            MihomoApiJsonSerializerContext.Default.MihomoConnections, cancellationToken));
         var observedAt = timeProvider.GetUtcNow();
         return [.. users.Where(user => totals.ContainsKey(user.UserId)).OrderBy(user => user.UserId)
             .Select(user => new BackendUserTraffic(user.UserId, totals[user.UserId].Upload,
@@ -213,7 +233,13 @@ internal abstract class MihomoEngineProvider<TConfig>(HttpClient? httpClient, Ti
         }
     }
 
-    private async Task<MihomoConnections?> PollAsync(int port, string secret, CancellationToken cancellationToken)
+    private void StopWatcher(Guid serviceId)
+    {
+        if (watchers.TryRemove(serviceId, out var watcher)) watcher.Dispose();
+    }
+
+    private async Task<T?> PollAsync<T>(int port, string secret, JsonTypeInfo<T> type, CancellationToken cancellationToken)
+        where T : class
     {
         if (httpClient is null) return null;
         using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/connections");
@@ -225,10 +251,9 @@ internal abstract class MihomoEngineProvider<TConfig>(HttpClient? httpClient, Ti
             using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaximumApiResponseBytes)
                 return null;
-            var body = await response.Content.ReadAsStringAsync(timeout.Token);
-            return body.Length > MaximumApiResponseBytes
-                ? null
-                : JsonSerializer.Deserialize(body, MihomoApiJsonSerializerContext.Default.MihomoConnections);
+            await response.Content.LoadIntoBufferAsync(MaximumApiResponseBytes, timeout.Token);
+            using var body = await response.Content.ReadAsStreamAsync(timeout.Token);
+            return JsonSerializer.Deserialize(body, type);
         }
         catch (Exception exception) when (exception is HttpRequestException or JsonException
                                               or OperationCanceledException && !cancellationToken.IsCancellationRequested)

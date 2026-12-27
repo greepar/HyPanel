@@ -27,6 +27,27 @@ public sealed class AgentUsageStateStoreTests
     }
 
     [TestMethod]
+    public async Task RecordCumulativeAsync_CommitsServicesTogetherAndRejectsPartialInvalidPoll()
+    {
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var user = Guid.NewGuid();
+        var store = CreateStore();
+        var time = DateTimeOffset.UtcNow;
+        BackendUserTraffic Value(long value) => new(user, value, value, time);
+        await store.RecordCumulativeAsync([(first, [Value(0)]), (second, [Value(0)])], CancellationToken.None);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => store.RecordCumulativeAsync(
+            [(first, [Value(10)]), (second, [Value(-1)])], CancellationToken.None));
+        Assert.AreEqual(0, (await CreateStore().LoadAsync(CancellationToken.None)).PendingBatches.Count);
+        await store.RecordCumulativeAsync([(first, [Value(12)]), (second, [Value(20)])], CancellationToken.None);
+        var restored = await CreateStore().LoadAsync(CancellationToken.None);
+        Assert.AreEqual(2, restored.PendingBatches.Count);
+        var deltas = restored.PendingBatches.SelectMany(batch => batch.Records).ToDictionary(item => item.ServiceId);
+        Assert.AreEqual(12L, deltas[first].UploadBytes);
+        Assert.AreEqual(20L, deltas[second].DownloadBytes);
+    }
+
+    [TestMethod]
     public async Task EnqueueAndLoadAsync_PersistsPendingBatch()
     {
         var batch = CreateBatch(Guid.Parse("11111111-1111-1111-1111-111111111111"));

@@ -28,6 +28,8 @@ public sealed class Hysteria2Provider(HttpClient? httpClient = null, TimeProvide
 
     public string BackendType => "hysteria2";
 
+    public bool CanProbeWithoutExecution => true;
+
     public BackendCapabilities Capabilities =>
         BackendCapabilities.MultiUser |
         BackendCapabilities.PerUserTraffic |

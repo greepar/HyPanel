@@ -1,7 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 using HyPanel.Shared.Contracts;
-using HyPanel.Shared.Serialization;
 
 namespace HyPanel.Agent;
 
@@ -17,7 +16,7 @@ public sealed class EnrollmentClient(HttpClient httpClient) : IEnrollmentClient
         using var requestMessage = new HttpRequestMessage(HttpMethod.Post, new Uri(panelBaseUri, EnrollmentUri));
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(
             request,
-            HyPanelJsonSerializerContext.Default.AgentEnrollmentRequest);
+            AgentSyncJsonSerializerContext.Default.AgentEnrollmentRequest);
         requestMessage.Content = new ByteArrayContent(requestBytes);
         requestMessage.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
@@ -27,7 +26,7 @@ public sealed class EnrollmentClient(HttpClient httpClient) : IEnrollmentClient
         var responseBytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
         return JsonSerializer.Deserialize(
                    responseBytes,
-                   HyPanelJsonSerializerContext.Default.AgentEnrollmentResponse)
+                   AgentSyncJsonSerializerContext.Default.AgentEnrollmentResponse)
                ?? throw new HttpRequestException("The enrollment response was empty or invalid.");
     }
 }

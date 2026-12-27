@@ -8,12 +8,19 @@ public sealed class BackendBinaryManager(
     AgentEnrollmentOptions options,
     AgentCredentialStore credentialStore,
     HttpClient httpClient,
-    IHostEnvironment environment,
-    ILogger<BackendBinaryManager> logger)
+    bool isDevelopment,
+    ILogger<BackendBinaryManager> logger,
+    TimeProvider? timeProvider = null)
 {
     private static readonly SemaphoreSlim DownloadLock = new(1, 1);
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
     private const long MaximumArtifactSize = 512L * 1024 * 1024;
+
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+    private static readonly TimeSpan VerificationInterval = TimeSpan.FromHours(1);
+    // Guarded by DownloadLock. Only non-executing probes may reuse these checks.
+    private readonly Dictionary<string, Verification> verified = new(StringComparer.Ordinal);
+    private sealed record Verification(string Sha256, DateTime LastWriteUtc, long Timestamp);
 
     public string CurrentRid => RuntimeInformation.RuntimeIdentifier;
 
@@ -37,6 +44,7 @@ public sealed class BackendBinaryManager(
                 try
                 {
                     File.Delete(file);
+                    verified.Remove(Path.GetFullPath(file));
                     logger.LogInformation("Removed unused backend binary {File}.", Path.GetRelativePath(root, file));
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -62,24 +70,43 @@ public sealed class BackendBinaryManager(
     }
 
     public Task<string> EnsureAsync(BackendArtifact artifact, CancellationToken cancellationToken) =>
-        EnsureArtifactAsync(artifact, "backends", "/api/backend-releases/v1/assets/", cancellationToken);
+        EnsureArtifactAsync(artifact, allowCached: false, cancellationToken);
 
-    private async Task<string> EnsureArtifactAsync(BackendArtifact artifact, string directoryName, string assetPath,
+    internal Task<string> EnsureForProbeAsync(BackendArtifact artifact, CancellationToken cancellationToken) =>
+        EnsureArtifactAsync(artifact, allowCached: true, cancellationToken);
+
+    private async Task<string> EnsureArtifactAsync(BackendArtifact artifact, bool allowCached,
         CancellationToken cancellationToken)
     {
         ValidateArtifact(artifact);
-        var root = Path.Combine(options.DataDirectory, directoryName);
+        var root = Path.Combine(options.DataDirectory, "backends");
         var destinationDirectory = Path.Combine(root, BinaryFolder(artifact));
         var destination = EnsureChildPath(destinationDirectory, artifact.FileName);
-        Directory.CreateDirectory(destinationDirectory);
+        string RememberVerifiedFile()
+        {
+            verified[destination] = new Verification(artifact.Sha256, File.GetLastWriteTimeUtc(destination),
+                clock.GetTimestamp());
+            return destination;
+        }
 
         await DownloadLock.WaitAsync(cancellationToken);
         try
         {
+            if (allowCached && verified.TryGetValue(destination, out var previous)
+                && previous.Sha256 == artifact.Sha256
+                && clock.GetElapsedTime(previous.Timestamp) < VerificationInterval)
+            {
+                var file = new FileInfo(destination);
+                if (file.Exists && file.Length == artifact.Size && file.LastWriteTimeUtc == previous.LastWriteUtc)
+                    return destination;
+            }
+
+            verified.Remove(destination);
+            Directory.CreateDirectory(destinationDirectory);
             if (await IsExpectedFileAsync(destination, artifact, cancellationToken))
             {
                 SetExecutable(destination);
-                return destination;
+                return RememberVerifiedFile();
             }
 
             // Agents before 0.5.38 kept a copy per backend type (backends/<type>/<version>/<rid>/<file>); reuse one.
@@ -100,7 +127,7 @@ public sealed class BackendBinaryManager(
                 {
                     if (File.Exists(copy)) File.Delete(copy);
                 }
-                return destination;
+                return RememberVerifiedFile();
             }
 
             DiskSpace.Require(destinationDirectory, artifact.Size);
@@ -108,7 +135,7 @@ public sealed class BackendBinaryManager(
             var credentials = await credentialStore.TryLoadAsync(cancellationToken)
                 ?? throw new InvalidOperationException("Agent credentials are required to download a backend binary.");
             var panelUri = ValidatePanelUri(credentials.PanelBaseUrl);
-            var assetUri = new Uri(panelUri, assetPath + Uri.EscapeDataString(artifact.FileName));
+            var assetUri = new Uri(panelUri, "/api/backend-releases/v1/assets/" + Uri.EscapeDataString(artifact.FileName));
             var temporary = EnsureChildPath(destinationDirectory, $".{artifact.FileName}.{Guid.NewGuid():N}.tmp");
             try
             {
@@ -141,7 +168,7 @@ public sealed class BackendBinaryManager(
                 }
                 SetExecutable(temporary);
                 File.Move(temporary, destination, overwrite: true);
-                return destination;
+                return RememberVerifiedFile();
             }
             finally
             {
@@ -179,7 +206,7 @@ public sealed class BackendBinaryManager(
     private Uri ValidatePanelUri(string panelBaseUrl)
     {
         if (!Uri.TryCreate(panelBaseUrl, UriKind.Absolute, out var uri) || !string.IsNullOrEmpty(uri.UserInfo) ||
-            (uri.Scheme != Uri.UriSchemeHttps && !(environment.IsDevelopment() && uri.IsLoopback && uri.Scheme == Uri.UriSchemeHttp)))
+            (uri.Scheme != Uri.UriSchemeHttps && !(isDevelopment && uri.IsLoopback && uri.Scheme == Uri.UriSchemeHttp)))
             throw new InvalidOperationException("The configured Panel URL must use HTTPS (except loopback HTTP in Development).");
         return uri;
     }

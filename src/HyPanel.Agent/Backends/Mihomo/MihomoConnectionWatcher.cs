@@ -4,14 +4,16 @@ using System.Text.Json;
 namespace HyPanel.Agent.Backends.Mihomo;
 
 /// <summary>
-/// Keeps a WebSocket to one Mihomo instance's <c>/connections</c> stream, which pushes the open connections every
-/// <see cref="Interval"/>. Seeing each connection until shortly before it closes leaves only the last fraction of a
+/// Keeps a WebSocket to one multi-user instance's <c>/connections</c> stream. Polls every 500 ms while active,
+/// every 2 s after 30 quiet seconds. Seeing each connection until shortly before it closes leaves only the last fraction of a
 /// second to the process-total reconciliation in <see cref="MihomoTrafficTracker"/>, so the split between users stays
 /// close to exact. Stops by itself when nobody has asked for the traffic for a while (the service is gone).
 /// </summary>
 internal sealed class MihomoConnectionWatcher : IDisposable
 {
     public const int Interval = 500;
+    private const int QuietInterval = 2000;
+    private const int QuietSamples = 60;
     private const int MaximumMessageBytes = 8 * 1024 * 1024;
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(2);
@@ -28,9 +30,10 @@ internal sealed class MihomoConnectionWatcher : IDisposable
         Secret = secret;
         this.clock = clock;
         lastWanted = clock.GetTimestamp();
+        var token = stopping.Token;
         _ = Task.Run(async () =>
         {
-            try { await RunAsync(stopping.Token); }
+            try { await RunAsync(token); }
             finally { stopped(this); }
         });
     }
@@ -58,13 +61,13 @@ internal sealed class MihomoConnectionWatcher : IDisposable
     {
         lock (tracker)
         {
-            var totals = snapshot is null
-                ? tracker.Totals
-                : tracker.Observe(snapshot, name => name is not null && names.TryGetValue(name, out var id) ? id : null);
+            if (snapshot is not null) tracker.Observe(snapshot, UserOf);
             // A copy, so the caller reads it outside the lock while the stream keeps counting.
-            return new Dictionary<Guid, (long Upload, long Download)>(totals);
+            return new Dictionary<Guid, (long Upload, long Download)>(tracker.Totals);
         }
     }
+
+    private Guid? UserOf(string? name) => name is not null && names.TryGetValue(name, out var id) ? id : null;
 
     public void Dispose()
     {
@@ -74,7 +77,10 @@ internal sealed class MihomoConnectionWatcher : IDisposable
 
     private async Task RunAsync(CancellationToken cancellationToken)
     {
-        var buffer = new byte[64 * 1024];
+        var interval = Interval;
+        var quiet = 0;
+        long upload = 0, download = 0;
+        var buffer = new byte[16 * 1024];
         while (!cancellationToken.IsCancellationRequested
                && clock.GetElapsedTime(Interlocked.Read(ref lastWanted)) < IdleTimeout)
         {
@@ -85,9 +91,11 @@ internal sealed class MihomoConnectionWatcher : IDisposable
                 using (var connect = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
                     connect.CancelAfter(TimeSpan.FromSeconds(5));
-                    await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{Port}/connections?interval={Interval}"), connect.Token);
+                    await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{Port}/connections?interval={interval}"), connect.Token);
                 }
                 using var message = new MemoryStream();
+                var smallMessageMilliseconds = 0;
+                var connectedInterval = interval;
                 while (socket.State == WebSocketState.Open
                        && clock.GetElapsedTime(Interlocked.Read(ref lastWanted)) < IdleTimeout)
                 {
@@ -105,11 +113,32 @@ internal sealed class MihomoConnectionWatcher : IDisposable
                     catch (JsonException)
                     {
                     }
+                    // Let occasional large snapshots go after 30 seconds of smaller messages.
+                    smallMessageMilliseconds = message.Capacity > 128 * 1024 && message.Length < message.Capacity / 8
+                        ? smallMessageMilliseconds + interval : 0;
                     message.SetLength(0);
+                    if (smallMessageMilliseconds >= 30_000)
+                    {
+                        message.Capacity = 0;
+                        smallMessageMilliseconds = 0;
+                    }
                     if (snapshot is null) continue;
-                    Observe(snapshot);
+                    lock (tracker) tracker.Observe(snapshot, UserOf);
                     Interlocked.Exchange(ref lastMessage, clock.GetTimestamp());
+
+                    // The interval is negotiated at connection time. Activity includes short connections
+                    // visible only in the totals. Switch back immediately without the failure backoff.
+                    var active = snapshot.Connections is { Length: > 0 } ||
+                        snapshot.UploadTotal != upload || snapshot.DownloadTotal != download;
+                    upload = snapshot.UploadTotal;
+                    download = snapshot.DownloadTotal;
+                    quiet = active ? 0 : Math.Min(quiet + 1, QuietSamples);
+                    var next = quiet == QuietSamples ? QuietInterval : Interval;
+                    if (interval == next) continue;
+                    interval = next;
+                    break;
                 }
+                if (connectedInterval != interval) continue;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

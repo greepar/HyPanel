@@ -9,8 +9,11 @@ namespace HyPanel.Agent.Backends.Mihomo;
 /// </summary>
 internal sealed class MihomoTrafficTracker
 {
-    private readonly Dictionary<string, (Guid User, long Upload, long Download)> open = new(StringComparer.Ordinal);
+    private Dictionary<string, (Guid User, long Upload, long Download)> open = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, (long Upload, long Download)> totals = [];
+    private Dictionary<string, (Guid User, long Upload, long Download)> current = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, (long Upload, long Download)> seen = [];
+    private readonly Dictionary<Guid, (long Upload, long Download)> closed = [];
     private long processUpload;
     private long processDownload;
 
@@ -29,8 +32,9 @@ internal sealed class MihomoTrafficTracker
             processDownload = 0;
         }
 
-        var seen = new Dictionary<Guid, (long Upload, long Download)>();
-        var current = new Dictionary<string, (Guid User, long Upload, long Download)>(StringComparer.Ordinal);
+        seen.Clear();
+        closed.Clear();
+        current.Clear();
         foreach (var connection in snapshot.Connections ?? [])
         {
             if (connection.Id is null || userOf(connection.Metadata?.InboundUser) is not { } user
@@ -43,7 +47,6 @@ internal sealed class MihomoTrafficTracker
         }
 
         // Connections that closed since the last poll: their last bytes are in the process totals only.
-        var closed = new Dictionary<Guid, (long Upload, long Download)>();
         foreach (var (id, previous) in open)
             if (!current.ContainsKey(id)) Add(closed, previous.User, Math.Max(1, previous.Upload), Math.Max(1, previous.Download));
 
@@ -53,8 +56,11 @@ internal sealed class MihomoTrafficTracker
         Share(restUpload, closed.Count > 0 ? closed : seen.Count > 0 ? seen : totals, upload: true);
         Share(restDownload, closed.Count > 0 ? closed : seen.Count > 0 ? seen : totals, upload: false);
 
-        open.Clear();
-        foreach (var (id, value) in current) open[id] = value;
+        // Reuse both tables without keeping the previous snapshot's connection ids alive.
+        (open, current) = (current, open);
+        current.Clear();
+        if (current.Capacity > 1024 && open.Count < current.Capacity / 8)
+            current.TrimExcess(open.Count);
         processUpload = snapshot.UploadTotal;
         processDownload = snapshot.DownloadTotal;
         return totals;

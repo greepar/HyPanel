@@ -7,6 +7,9 @@ public interface IBackendProvider
 {
     string BackendType { get; }
 
+    /// <summary>True only if health and traffic probes never execute the backend binary.</summary>
+    bool CanProbeWithoutExecution => false;
+
     BackendCapabilities Capabilities { get; }
 
     ValueTask<BackendValidationResult> ValidateAsync(

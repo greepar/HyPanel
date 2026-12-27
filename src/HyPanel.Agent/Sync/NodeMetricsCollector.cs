@@ -11,20 +11,49 @@ public sealed class NodeMetricsCollector(AgentEnrollmentOptions options, TimePro
     private long? previousLinuxBusyTicks;
     private long? previousLinuxTotalTicks;
 
+    private NodeMetrics? cached;
+    private long sampledAt;
+    private long capacityAt;
+    private long portsAt;
+
+    public void Invalidate() => cached = null;
+
     public NodeMetrics Collect()
     {
+        var now = timeProvider.GetTimestamp();
         var observedAt = timeProvider.GetUtcNow();
+        if (cached is not null && timeProvider.GetElapsedTime(sampledAt, now) < TimeSpan.FromSeconds(8))
+            return cached;
+        sampledAt = now;
         var cpuPercent = OperatingSystem.IsLinux()
             ? CollectLinuxCpuPercent()
             : CollectPortableCpuPercent(observedAt);
         previousSampleAt = observedAt;
-        var memory = GC.GetGCMemoryInfo();
-        var memoryTotal = Math.Max(0, memory.TotalAvailableMemoryBytes);
-        var memoryAvailable = memoryTotal == 0 ? 0 : Math.Clamp(memoryTotal - memory.MemoryLoadBytes, 0, memoryTotal);
-        var (diskTotal, diskAvailable) = GetDiskMetrics();
+        long memoryTotal, memoryAvailable, diskTotal, diskAvailable;
+        if (cached is null || timeProvider.GetElapsedTime(capacityAt, now) >= TimeSpan.FromSeconds(30))
+        {
+            var memory = GC.GetGCMemoryInfo();
+            memoryTotal = Math.Max(0, memory.TotalAvailableMemoryBytes);
+            memoryAvailable = Math.Clamp(memoryTotal - memory.MemoryLoadBytes, 0, memoryTotal);
+            (diskTotal, diskAvailable) = GetDiskMetrics();
+            capacityAt = now;
+        }
+        else
+        {
+            memoryTotal = cached.MemoryTotalBytes;
+            memoryAvailable = cached.MemoryAvailableBytes;
+            diskTotal = cached.DiskTotalBytes;
+            diskAvailable = cached.DiskAvailableBytes;
+        }
         var (networkUpload, networkDownload) = GetNetworkMetrics();
-        var (tcpPorts, udpPorts) = GetListeningPorts();
-        return new NodeMetrics(
+        var tcpPorts = cached?.ListeningTcpPorts;
+        var udpPorts = cached?.ListeningUdpPorts;
+        if (cached is null || timeProvider.GetElapsedTime(portsAt, now) >= TimeSpan.FromMinutes(1))
+        {
+            (tcpPorts, udpPorts) = GetListeningPorts();
+            portsAt = now;
+        }
+        return cached = new NodeMetrics(
             observedAt,
             Math.Max(0, Environment.TickCount64 / 1000),
             cpuPercent,

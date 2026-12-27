@@ -6,6 +6,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishAot>true</PublishAot>
+    <!-- Favor a small heap over short pauses on low-memory nodes. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Size trimming for the NativeAOT binary (about -12% on linux-x64). UseSystemResourceKeys is deliberately left
          off: it saves only ~0.5% but turns runtime error messages reported to the Panel into resource keys. -->
@@ -26,6 +30,12 @@
     <WriteLinesToFile File="$(GeneratedBuildInfo)" Overwrite="true" Lines="namespace HyPanel.Agent%3B internal static class BuildInfo { public const string Version = &quot;$(AgentBuildVersion)&quot;%3B private const string PublishedRuntimeIdentifier = &quot;$(AgentRuntimeIdentifier)&quot;%3B public static string RuntimeIdentifier => string.IsNullOrEmpty(PublishedRuntimeIdentifier) ? System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier : PublishedRuntimeIdentifier%3B }" />
     <ItemGroup><Compile Include="$(GeneratedBuildInfo)" /></ItemGroup>
   </Target>
+
+  <ItemGroup>
+    <!-- Moderate memory conservation. Allow up to 2 MiB of Gen 0 budget for bursts of sync and traffic data. -->
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="2097152" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting" />

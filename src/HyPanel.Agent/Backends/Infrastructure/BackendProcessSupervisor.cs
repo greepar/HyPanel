@@ -19,6 +19,7 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
 
     /// <summary>Raised (from an output reader thread) whenever a backend writes a new line.</summary>
     public event Action? LogWritten;
+    public event Action? UnexpectedExit;
 
     /// <summary>
     /// Lines numbered above <paramref name="after"/> for every service that has some, oldest first. Numbers start at
@@ -62,16 +63,28 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
 
             var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             managed.IntentionalStop = false;
+            managed.Error = null;
+            managed.Process = process;
             process.Exited += (_, _) =>
             {
-                managed.ExitCode = process.ExitCode;
-                managed.Error = managed.IntentionalStop || process.ExitCode == 0
-                    ? null
-                    : $"Backend process exited with code {process.ExitCode}.";
+                if (managed.Process != process) return;
+                int code;
+                try { code = process.ExitCode; }
+                catch (InvalidOperationException) { return; } // Already disposed during replacement.
+                managed.ExitCode = code;
+                managed.Error = managed.IntentionalStop || code == 0 ? null : $"Backend process exited with code {code}.";
+                if (!managed.IntentionalStop) UnexpectedExit?.Invoke();
             };
-            if (!process.Start()) throw new InvalidOperationException("Backend process did not start.");
-            managed.Process = process;
-            managed.Error = null;
+            try
+            {
+                if (!process.Start()) throw new InvalidOperationException("Backend process did not start.");
+            }
+            catch
+            {
+                managed.Process = null;
+                process.Dispose();
+                throw;
+            }
             _ = CaptureOutputAsync(process.StandardOutput, "stdout", managed);
             _ = CaptureOutputAsync(process.StandardError, "stderr", managed);
             return managed.Status(ServiceRuntimeStatus.Running);
@@ -151,7 +164,7 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
         processes.Values.Select(item => item.Process).Where(process => process is { HasExited: false })
             .Select(process => process!.Id).ToHashSet();
 
-    public BackendProcessStatus GetStatus(Guid serviceId)
+    public BackendProcessStatus GetStatus(Guid serviceId, bool includeLogs = true)
     {
         if (!processes.TryGetValue(serviceId, out var managed))
         {
@@ -163,7 +176,7 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
             : managed.Error is null
                 ? ServiceRuntimeStatus.Stopped
                 : ServiceRuntimeStatus.Failed;
-        return managed.Status(status);
+        return managed.Status(status, includeLogs);
     }
 
     public async ValueTask DisposeAsync()
@@ -241,7 +254,7 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
         public SemaphoreSlim Gate { get; } = new(1, 1);
         public Process? Process { get; set; }
         public int ExitCode { get; set; }
-        public bool IntentionalStop { get; set; }
+        public volatile bool IntentionalStop;
         public string? Error { get; set; }
 
         public void AddLog(string line)
@@ -260,6 +273,7 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
         {
             lock (logs)
             {
+                if (after == lastSequence) return (lastSequence + 1, []);
                 var oldest = lastSequence - logs.Count + 1;
                 // A cursor behind the buffer (lines rolled out unsent) sends everything still held.
                 var skip = after >= oldest && after <= lastSequence ? after - oldest + 1 : 0;
@@ -268,11 +282,11 @@ public sealed class BackendProcessSupervisor(ILogger<BackendProcessSupervisor> l
             }
         }
 
-        public BackendProcessStatus Status(ServiceRuntimeStatus status)
+        public BackendProcessStatus Status(ServiceRuntimeStatus status, bool includeLogs = true)
         {
             lock (logs)
                 return new(ServiceId, status, Process is { HasExited: false } ? Process.Id : null, ExitCode,
-                    [.. logs], Error);
+                    includeLogs ? [.. logs] : [], Error);
         }
     }
 }

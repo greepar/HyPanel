@@ -6,8 +6,6 @@ using HyPanel.Agent.Backends;
 using HyPanel.Agent.Backends.Infrastructure;
 using HyPanel.Agent.Reconciliation;
 using HyPanel.Shared.Contracts;
-using Microsoft.Extensions.FileProviders;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -89,6 +87,64 @@ public sealed class ReconciliationInfrastructureTests
         Assert.AreEqual(firstPath, secondPath);
         CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(firstPath));
         Assert.AreEqual(1, handler.RequestCount);
+    }
+
+    private sealed class VerificationClock : TimeProvider
+    {
+        public long Timestamp { get; set; }
+        public override long GetTimestamp() => Timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    [TestMethod]
+    [DataRow("periodic")]
+    [DataRow("execution")]
+    [DataRow("modified")]
+    [DataRow("missing")]
+    [DataRow("size")]
+    [DataRow("digest")]
+    public async Task BackendBinaryManager_OnlyReusesUnchangedFilesForNonExecutingProbes(string trigger)
+    {
+        var payload = "original"u8.ToArray();
+        var clock = new VerificationClock();
+        using var handler = new RecordingHandler(request => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new ByteArrayContent(payload),
+        });
+        using var client = new HttpClient(handler);
+        var manager = await CreateBinaryManagerAsync(client, clock: clock);
+        var artifact = Artifact(payload);
+        var path = await manager.EnsureAsync(artifact, CancellationToken.None);
+        var modified = File.GetLastWriteTimeUtc(path);
+
+        // Same size and timestamp: a full read would notice the changed bytes and download again.
+        await File.WriteAllBytesAsync(path, "tampered"u8.ToArray());
+        File.SetLastWriteTimeUtc(path, modified);
+        clock.Timestamp = TimeSpan.FromMinutes(59).Ticks;
+        Assert.AreEqual(path, await manager.EnsureForProbeAsync(artifact, CancellationToken.None));
+        Assert.AreEqual(1, handler.RequestCount);
+
+        switch (trigger)
+        {
+            case "periodic": clock.Timestamp = TimeSpan.FromHours(1).Ticks; break;
+            case "modified": File.SetLastWriteTimeUtc(path, modified.AddMinutes(1)); break;
+            case "missing": File.Delete(path); break;
+            case "size":
+                File.WriteAllText(path, "short");
+                File.SetLastWriteTimeUtc(path, modified);
+                break;
+            case "digest":
+                payload = "revision"u8.ToArray();
+                artifact = Artifact(payload);
+                break;
+        }
+
+        var repaired = trigger == "execution"
+            ? await manager.EnsureAsync(artifact, CancellationToken.None)
+            : await manager.EnsureForProbeAsync(artifact, CancellationToken.None);
+        Assert.AreEqual(2, handler.RequestCount);
+        CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(repaired));
     }
 
     [TestMethod]
@@ -317,16 +373,30 @@ public sealed class ReconciliationInfrastructureTests
         var service = Service("recover", "tcp");
         Assert.IsTrue((await fixture.Reconciler.ApplyAsync(Desired(1, [service]), fixture.Credentials,
             CancellationToken.None)).Succeeded);
+        // A running service can use a metadata-only probe, but recovery must verify before starting.
+        var path = Path.Combine(dataDirectory, "backends", "backend.bin", "backend.bin");
+        var modified = File.GetLastWriteTimeUtc(path);
+        var state = await fixture.StateStore.LoadAsync(CancellationToken.None);
+        var changed = new byte[ReconcilerFixture.ArtifactPayload.Length];
+        await File.WriteAllBytesAsync(path, changed);
+        File.SetLastWriteTimeUtc(path, modified);
+        await fixture.Reconciler.RefreshRuntimeStatesAsync(state, CancellationToken.None);
+        CollectionAssert.AreEqual(changed, await File.ReadAllBytesAsync(path));
+
         var original = fixture.Supervisor.GetStatus(service.ServiceId).ProcessId;
         Assert.IsNotNull(original);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Supervisor.UnexpectedExit += () => exited.TrySetResult();
         using (var process = System.Diagnostics.Process.GetProcessById(original.Value))
         {
             process.Kill();
             await process.WaitForExitAsync();
         }
 
-        await fixture.Reconciler.RefreshRuntimeStatesAsync(CancellationToken.None);
+        await exited.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await fixture.Reconciler.RefreshRuntimeStatesAsync(state, CancellationToken.None);
 
+        CollectionAssert.AreEqual(ReconcilerFixture.ArtifactPayload, await File.ReadAllBytesAsync(path));
         var restarted = fixture.Supervisor.GetStatus(service.ServiceId);
         Assert.AreEqual(ServiceRuntimeStatus.Running, restarted.Status);
         Assert.IsNotNull(restarted.ProcessId);
@@ -576,15 +646,16 @@ public sealed class ReconciliationInfrastructureTests
         CollectionAssert.AreEqual(payload, File.ReadAllBytes(reality));
     }
 
-    private async Task<BackendBinaryManager> CreateBinaryManagerAsync(HttpClient client, Guid? agentId = null)
+    private async Task<BackendBinaryManager> CreateBinaryManagerAsync(HttpClient client, Guid? agentId = null,
+        TimeProvider? clock = null)
     {
         var options = new AgentEnrollmentOptions(null, null, dataDirectory);
         var credentialStore = new AgentCredentialStore(options, NullLogger<AgentCredentialStore>.Instance);
         await credentialStore.SaveAsync(
             new AgentCredentials("https://panel.example", agentId ?? Guid.NewGuid(), "agent-secret", Guid.NewGuid(),
                 30), CancellationToken.None);
-        return new BackendBinaryManager(options, credentialStore, client, new TestHostEnvironment(),
-            NullLogger<BackendBinaryManager>.Instance);
+        return new BackendBinaryManager(options, credentialStore, client, isDevelopment: false,
+            NullLogger<BackendBinaryManager>.Instance, clock);
     }
 
     private static BackendArtifact Artifact(byte[] payload) => new("fake", "1.0.0",
@@ -609,14 +680,6 @@ public sealed class ReconciliationInfrastructureTests
         }
     }
 
-    private sealed class TestHostEnvironment : IHostEnvironment
-    {
-        public string EnvironmentName { get; set; } = Environments.Production;
-        public string ApplicationName { get; set; } = "HyPanel.Agent.Tests";
-        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
-        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
-    }
-
     private sealed class FakeProvider : IBackendProvider, IConfigTestingBackend
     {
         /// <summary>Configs containing "rejected" fail the program's own test, like <c>xray run -test</c> would.</summary>
@@ -626,6 +689,7 @@ public sealed class ReconciliationInfrastructureTests
                 : null);
 
         public string BackendType => "fake";
+        public bool CanProbeWithoutExecution => true;
         public BackendCapabilities Capabilities => BackendCapabilities.ConfigValidation;
 
         public ValueTask<BackendValidationResult> ValidateAsync(ServiceDesiredState desiredState,
@@ -697,7 +761,7 @@ public sealed class ReconciliationInfrastructureTests
                 Guid.NewGuid(), 30);
             var credentialStore = new AgentCredentialStore(options, NullLogger<AgentCredentialStore>.Instance);
             await credentialStore.SaveAsync(credentials, CancellationToken.None);
-            var binaryManager = new BackendBinaryManager(options, credentialStore, client, new TestHostEnvironment(),
+            var binaryManager = new BackendBinaryManager(options, credentialStore, client, isDevelopment: false,
                 NullLogger<BackendBinaryManager>.Instance);
             var stateStore = new AgentStateStore(options);
             var instanceStore = new BackendInstanceStore(options);

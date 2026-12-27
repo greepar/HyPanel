@@ -6,7 +6,6 @@ using HyPanel.Agent;
 using HyPanel.Agent.Backends.Infrastructure;
 using HyPanel.Agent.Updates;
 using HyPanel.Shared.Contracts;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -319,7 +318,7 @@ public sealed class AgentUpdaterTests
     private AgentUpdateStateStore CreateStore() => new(new AgentEnrollmentOptions(null, null, directory));
     private AgentUpdater CreateUpdater(AgentUpdateStateStore store, HttpMessageHandler handler) => new(
         NullLogger<AgentUpdater>.Instance, new HttpClient(handler), store,
-        new BackendProcessSupervisor(NullLogger<BackendProcessSupervisor>.Instance), null, new Lifetime());
+        new BackendProcessSupervisor(NullLogger<BackendProcessSupervisor>.Instance), null, () => { });
     private AgentUpdateLocalState State(AgentUpdateStatus status) => new(Guid.NewGuid(), status, BuildInfo.Version,
         BuildInfo.RuntimeIdentifier, "agent.tar.gz", new string('a', 64), 1, DateTimeOffset.UtcNow, "0.9.0",
         Path.Combine(directory, "hypanel-agent"));
@@ -357,13 +356,5 @@ public sealed class AgentUpdaterTests
             RequestCount++;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
         }
-    }
-
-    private sealed class Lifetime : IHostApplicationLifetime
-    {
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => CancellationToken.None;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() { }
     }
 }

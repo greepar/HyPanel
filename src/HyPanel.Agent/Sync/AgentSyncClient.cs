@@ -3,7 +3,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using HyPanel.Shared.Contracts;
-using HyPanel.Shared.Serialization;
 
 namespace HyPanel.Agent;
 
@@ -46,14 +45,14 @@ internal sealed class AgentSyncClient(HttpClient client, TimeProvider time)
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed) return null;
         response.EnsureSuccessStatusCode();
         var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
-        var watch = JsonSerializer.Deserialize(bytes, HyPanelJsonSerializerContext.Default.AgentWatchResponse)
+        var watch = JsonSerializer.Deserialize(bytes, AgentSyncJsonSerializerContext.Default.AgentWatchResponse)
                     ?? throw new JsonException("The watch response was empty.");
         return watch.Changed;
     }
 
     public async Task<AgentSyncResponse> SyncAsync(AgentCredentials credentials, AgentSyncRequest request, CancellationToken ct)
     {
-        var body = JsonSerializer.SerializeToUtf8Bytes(request, HyPanelJsonSerializerContext.Default.AgentSyncRequest);
+        var body = JsonSerializer.SerializeToUtf8Bytes(request, AgentSyncJsonSerializerContext.Default.AgentSyncRequest);
         var compress = gzipPanel == credentials.PanelBaseUrl
                        && (rejectedGzipPanel != credentials.PanelBaseUrl || time.GetUtcNow() >= retryGzipAt);
         // A failed attempt, a different origin or a downgrade must all go back to plain JSON.
@@ -68,7 +67,7 @@ internal sealed class AgentSyncClient(HttpClient client, TimeProvider time)
             throw new AgentCredentialException();
         response.EnsureSuccessStatusCode();
         var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
-        var result = JsonSerializer.Deserialize(bytes, HyPanelJsonSerializerContext.Default.AgentSyncResponse)
+        var result = JsonSerializer.Deserialize(bytes, AgentSyncJsonSerializerContext.Default.AgentSyncResponse)
                      ?? throw new JsonException("The sync response was empty.");
         if (result.Commands is null || result.Commands.Any(command => !Enum.IsDefined(command.Type)))
             throw new JsonException("The sync response contains an unknown command type.");

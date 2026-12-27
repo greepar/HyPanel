@@ -2,7 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace HyPanel.Agent.Backends.Infrastructure;
 
-/// <summary>Lookup for the statically linked backend providers registered with DI.</summary>
+/// <summary>Lookup for the statically linked backend providers.</summary>
 public sealed class BackendProviderRegistry
 {
     private readonly Dictionary<string, IBackendProvider> providers;

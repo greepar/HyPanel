@@ -31,7 +31,7 @@ public sealed class SyncWorker(
     AgentEnrollmentOptions enrollmentOptions,
     HttpClient httpClient,
     TimeProvider timeProvider,
-    IHostApplicationLifetime applicationLifetime) : BackgroundService
+    Action stopApplication)
 {
     private readonly AgentSyncClient panel = new(httpClient, timeProvider);
     private const int DefaultIntervalSeconds = 8;
@@ -50,19 +50,21 @@ public sealed class SyncWorker(
     private readonly Guid logStreamId = Guid.NewGuid();
     private Dictionary<Guid, long> logCursors = [];
     private bool panelTakesLogs = true;
-    private HashSet<Guid> logServiceIds = [];
+    private readonly HashSet<Guid> logServiceIds = [];
     private DateTimeOffset nextLogProbe;
     private readonly Dictionary<Guid, (string ConfigJson, IReadOnlyList<string> Secrets)> logSecrets = [];
 
     // Early wake-ups of the sync loop: the Panel's watch says something changed, or a backend wrote output.
     private readonly SemaphoreSlim wake = new(0, 1);
     private volatile bool logsPending;
+    private readonly SemaphoreSlim backendExited = new(0, 1);
+    private volatile bool urgent;
     private volatile AgentCredentials? healthyWatch;
     private volatile AgentCredentials? watchCredentials;
     private long lastSeenRevision = -1;
     private TaskCompletionSource syncCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    internal async Task RunAsync(CancellationToken stoppingToken)
     {
         AgentCredentials credentials;
         AgentLocalState state;
@@ -70,7 +72,7 @@ public sealed class SyncWorker(
         if (File.Exists(Path.Combine(enrollmentOptions.DataDirectory, RevokedMarkerFileName)))
         {
             logger.LogCritical("This Agent's Node was deleted from the Panel. Uninstall the Agent or reinstall it with a new enrollment command.");
-            applicationLifetime.StopApplication();
+            stopApplication();
             return;
         }
 
@@ -99,6 +101,8 @@ public sealed class SyncWorker(
         var backoffSeconds = 0;
         var regularTick = false;
         processSupervisor.LogWritten += OnLogWritten;
+        processSupervisor.UnexpectedExit += OnBackendExit;
+        long? lastProbe = null;
         watchCredentials = credentials;
         _ = Task.Run(() => WatchLoopAsync(stoppingToken), CancellationToken.None);
 
@@ -108,21 +112,28 @@ public sealed class SyncWorker(
             try
             {
                 var pendingResults = commandState.PendingResults.ToArray();
-                await reconciler.RefreshRuntimeStatesAsync(stoppingToken);
+                urgent = false;
+                // Log bursts still upload promptly. Only poll the backends when due or after an exit.
+                var exited = backendExited.Wait(0);
+                if (exited || lastProbe is null || timeProvider.GetElapsedTime(lastProbe.Value) >= TimeSpan.FromSeconds(DefaultIntervalSeconds))
+                {
+                    if (exited) metricsCollector.Invalidate();
+                    await reconciler.RefreshRuntimeStatesAsync(state, stoppingToken);
+                    lastProbe = timeProvider.GetTimestamp();
+                }
                 var pendingUsageBatches = usageStateStore.GetPendingBatchesSnapshot();
                 var updateReport = await updateStateStore.GetReportAsync(stoppingToken);
                 var sendLogs = panelTakesLogs || timeProvider.GetUtcNow() >= nextLogProbe;
                 logsPending = false;
-                var logs = sendLogs ? await CollectLogsAsync(stoppingToken) : null;
-                var request = await BuildRequestAsync(state.AppliedRevision, WithPortHoppingErrors(reconciler.GetRuntimeStates()),
+                var logs = sendLogs ? CollectLogs(state.DesiredState) : null;
+                var request = await BuildRequestAsync(state, WithPortHoppingErrors(reconciler.GetRuntimeStates()),
                     pendingUsageBatches, pendingResults, updateReport, stoppingToken, logs);
-                // Local health checks and traffic collection still run every tick. A watch notification,
-                // a log or a completed proxy test interrupts either wait and forces the next sync.
+                // Only a quiet scheduled tick may defer the next heartbeat.
                 var remaining = regularTick && healthyWatch == credentials ? panel.IdleDelay(request) : TimeSpan.Zero;
                 if (remaining > TimeSpan.Zero)
                 {
                     regularTick = false;
-                    await WaitForWakeAsync(remaining, stoppingToken);
+                    if (!await WaitForWakeAsync(remaining, stoppingToken)) lastProbe = null;
                     continue;
                 }
                 var response = await panel.SyncAsync(credentials, request, stoppingToken);
@@ -134,11 +145,11 @@ public sealed class SyncWorker(
                 if (response.DesiredState is not null)
                 {
                     var result = await reconciler.ApplyAsync(response.DesiredState, credentials, stoppingToken);
-                    if (result.Succeeded)
-                    {
-                        state = await stateStore.LoadAsync(stoppingToken);
-                        await portHopping.ApplyAsync(state.DesiredState, stoppingToken);
-                    }
+                    // A partial apply can also persist recovery metadata at the previous revision.
+                    state = await stateStore.LoadAsync(stoppingToken);
+                    lastProbe = null;
+                    metricsCollector.Invalidate();
+                    if (result.Succeeded) await portHopping.ApplyAsync(state.DesiredState, stoppingToken);
                     reportSoon = true;
                 }
 
@@ -182,7 +193,7 @@ public sealed class SyncWorker(
                     await updater.ApplyOfferAsync(response.AgentUpdate, credentials, stoppingToken);
                 }
                 if (response.PanelUrl is { } panelUrl)
-                    credentials = await TryMovePanelAsync(credentials, panelUrl, state.AppliedRevision, stoppingToken);
+                    credentials = await TryMovePanelAsync(credentials, panelUrl, stoppingToken);
                 watchCredentials = credentials;
                 backoffSeconds = 0;
                 nextDelaySeconds = response.SyncIntervalSeconds is >= 1 and <= 300
@@ -244,7 +255,19 @@ public sealed class SyncWorker(
                 var woke = await WaitForWakeAsync(delay, stoppingToken);
                 regularTick = !woke && nextDelaySeconds == DefaultIntervalSeconds;
             }
-            else await Task.Delay(delay, timeProvider, stoppingToken);
+            else
+            {
+                // Keep the Panel's retry deadline even if a backend dies while the link is down.
+                var started = timeProvider.GetTimestamp();
+                var remaining = delay;
+                while (remaining > TimeSpan.Zero && await backendExited.WaitAsync(remaining, stoppingToken))
+                {
+                    metricsCollector.Invalidate();
+                    await reconciler.RefreshRuntimeStatesAsync(state, stoppingToken);
+                    lastProbe = timeProvider.GetTimestamp();
+                    remaining = delay - timeProvider.GetElapsedTime(started);
+                }
+            }
         }
     }
 
@@ -253,18 +276,13 @@ public sealed class SyncWorker(
         var started = timeProvider.GetUtcNow();
         try
         {
-            if (logsPending)
-            {
-                wake.Wait(0);
-                // Output already waiting: sync after the minimum gap rather than the full interval.
-                await Task.Delay(delay < LogSyncMinimumGap ? delay : LogSyncMinimumGap, timeProvider, cancellationToken);
-                return true;
-            }
-            if (!await wake.WaitAsync(delay, cancellationToken)) return false;
-            var elapsed = timeProvider.GetUtcNow() - started;
-            // Wake-ups from output are spaced out; a Panel change goes right away (logsPending stays false for it).
-            if (logsPending && elapsed < LogSyncMinimumGap)
-                await Task.Delay(LogSyncMinimumGap - elapsed, timeProvider, cancellationToken);
+            if (logsPending || urgent) wake.Wait(0);
+            else if (!await wake.WaitAsync(delay, cancellationToken)) return false;
+            // A process exit or Panel change can interrupt a log-only debounce.
+            var gap = delay < LogSyncMinimumGap ? delay : LogSyncMinimumGap;
+            var remaining = gap - (timeProvider.GetUtcNow() - started);
+            if (logsPending && !urgent && remaining > TimeSpan.Zero)
+                await wake.WaitAsync(remaining, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -272,7 +290,20 @@ public sealed class SyncWorker(
         return true;
     }
 
+    private void OnBackendExit()
+    {
+        try { backendExited.Release(); }
+        catch (SemaphoreFullException) { } // One refresh checks all processes.
+        Wake();
+    }
+
     private void Wake()
+    {
+        urgent = true;
+        Signal();
+    }
+
+    private void Signal()
     {
         try
         {
@@ -287,7 +318,7 @@ public sealed class SyncWorker(
     {
         if (!panelTakesLogs || logsPending) return;
         logsPending = true;
-        Wake();
+        Signal();
     }
 
     private void WatchLost()
@@ -359,19 +390,23 @@ public sealed class SyncWorker(
     }
 
     /// <summary>New output of every backend since the Panel's cursors, with secrets from the service config masked.</summary>
-    private async Task<IReadOnlyList<ServiceLogChunk>> CollectLogsAsync(CancellationToken cancellationToken)
+    private IReadOnlyList<ServiceLogChunk> CollectLogs(NodeDesiredState? desired)
     {
-        var desired = (await stateStore.LoadAsync(cancellationToken)).DesiredState;
-        var configs = (desired?.Services ?? []).ToDictionary(service => service.ServiceId, service => service.ConfigJson);
-        logServiceIds = [.. configs.Keys];
+        logServiceIds.Clear();
+        foreach (var service in desired?.Services ?? []) logServiceIds.Add(service.ServiceId);
+        foreach (var id in logSecrets.Keys)
+            if (!logServiceIds.Contains(id)) logSecrets.Remove(id);
+        var output = processSupervisor.LogsAfter(logCursors);
+        if (output.Count == 0 || desired is null) return [];
+        var configs = desired.Services.ToDictionary(service => service.ServiceId, service => service.ConfigJson);
         var chunks = new List<ServiceLogChunk>();
         var budget = MaximumLogBytesPerSync;
-        foreach (var (serviceId, firstSequence, lines) in processSupervisor.LogsAfter(logCursors))
+        foreach (var (serviceId, firstSequence, lines) in output)
         {
             // Output of a service the Panel no longer has would be refused and resent forever.
-            if (!configs.ContainsKey(serviceId)) continue;
+            if (!configs.TryGetValue(serviceId, out var config)) continue;
             if (budget <= 0) break;
-            var secrets = configs.TryGetValue(serviceId, out var config) ? SecretsFor(serviceId, config) : [];
+            var secrets = SecretsFor(serviceId, config);
             var taken = new List<string>(lines.Count);
             foreach (var line in lines.Take(1024))
             {
@@ -387,7 +422,7 @@ public sealed class SyncWorker(
 
     private IReadOnlyList<string> SecretsFor(Guid serviceId, string configJson)
     {
-        if (logSecrets.TryGetValue(serviceId, out var cached) && ReferenceEquals(cached.ConfigJson, configJson))
+        if (logSecrets.TryGetValue(serviceId, out var cached) && cached.ConfigJson == configJson)
             return cached.Secrets;
         IReadOnlyList<string> secrets;
         try
@@ -424,7 +459,7 @@ public sealed class SyncWorker(
     /// succeeds; until then the current address keeps working and the move is retried every 10 minutes.
     /// </summary>
     internal async Task<AgentCredentials> TryMovePanelAsync(AgentCredentials credentials, string panelUrl,
-        long appliedRevision, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         if (PanelMoveTarget(credentials.PanelBaseUrl, panelUrl) is not { } normalized ||
             timeProvider.GetUtcNow() < nextPanelMoveAttempt) return credentials;
@@ -432,7 +467,8 @@ public sealed class SyncWorker(
         var candidate = credentials with { PanelBaseUrl = normalized };
         try
         {
-            var request = await BuildRequestAsync(appliedRevision, WithPortHoppingErrors(reconciler.GetRuntimeStates()), [], [],
+            var request = await BuildRequestAsync(await stateStore.LoadAsync(cancellationToken),
+                WithPortHoppingErrors(reconciler.GetRuntimeStates()), [], [],
                 await updateStateStore.GetReportAsync(cancellationToken), cancellationToken);
             await panel.SyncAsync(candidate, request, cancellationToken);
         }
@@ -459,7 +495,7 @@ public sealed class SyncWorker(
         return string.Equals(normalized, current.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) ? null : normalized;
     }
 
-    private async Task<AgentSyncRequest> BuildRequestAsync(long appliedRevision,
+    private async Task<AgentSyncRequest> BuildRequestAsync(AgentLocalState state,
         IReadOnlyList<ServiceRuntimeState> services, IReadOnlyList<UsageBatch> usageBatches,
         IReadOnlyList<AgentCommandResult> results,
         AgentUpdateReport? updateReport,
@@ -468,7 +504,7 @@ public sealed class SyncWorker(
     {
         var publicIpv4 = await publicIpv4Resolver.GetAsync(cancellationToken);
         var publicIpv6 = await publicIpv6Resolver.GetAsync(cancellationToken);
-        var desired = (await stateStore.LoadAsync(cancellationToken)).DesiredState;
+        var desired = state.DesiredState;
         var exitCountries = exitCountryProbe.Observe(desired?.Services ?? []);
         if (exitCountries.Services.Count > 0 || exitCountries.Routes.Count > 0)
             services = [.. services.Select(state => state with
@@ -476,7 +512,7 @@ public sealed class SyncWorker(
                 ExitCountryCode = exitCountries.Services.GetValueOrDefault(state.ServiceId) ?? state.ExitCountryCode,
                 RouteExitCountries = exitCountries.Routes.GetValueOrDefault(state.ServiceId)
             })];
-        return new AgentSyncRequest(BuildInfo.Version, BuildInfo.RuntimeIdentifier, appliedRevision,
+        return new AgentSyncRequest(BuildInfo.Version, BuildInfo.RuntimeIdentifier, state.AppliedRevision,
             metricsCollector.Collect(), services, usageBatches, results, updateReport, publicIpv4,
             publicIpv4Resolver.CountryCode, CpuFeatures.SupportsX64V3, desired?.BackendArtifacts ?? [], publicIpv6,
             logs is null ? null : logStreamId, logs, acmeChallenges.Reports(), publicIpv4Resolver.City,
@@ -637,7 +673,7 @@ public sealed class SyncWorker(
             TryDelete(() => File.Delete(Path.Combine(dataDirectory, name)));
         TryDelete(() => Directory.Delete(Path.Combine(dataDirectory, "services"), recursive: true));
         Environment.ExitCode = 0;
-        applicationLifetime.StopApplication();
+        stopApplication();
     }
 
     private static void TryDelete(Action delete)

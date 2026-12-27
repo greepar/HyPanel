@@ -276,13 +276,34 @@ public sealed class XrayProviderTests
         Assert.AreEqual(BackendCapabilities.MultiUser | BackendCapabilities.PerUserTraffic | BackendCapabilities.TrafficStats | BackendCapabilities.Logs | BackendCapabilities.VersionQuery | BackendCapabilities.ConfigValidation, provider.Capabilities);
 
     [TestMethod]
+    public void QueryStats_ReadsRepeatedCountersAndSkipsUnknownFields()
+    {
+        // Uncompressed gRPC response: "a" = 300, unknown field 3, "b" = 0 (omitted).
+        var stats = XrayStatsClient.Parse(Convert.FromHexString("000000000F0A060A016110AC0218010A030A0162"));
+        Assert.AreEqual(2, stats.Count);
+        Assert.AreEqual(("a", 300L), stats[0]);
+        Assert.AreEqual(("b", 0L), stats[1]);
+    }
+
+    [TestMethod]
+    [DataRow("0100000000")]
+    [DataRow("00000000010A")]
+    [DataRow("00000000020A06")]
+    [DataRow("00000000030A0100")]
+    [DataRow("00000000020A")]
+    public void QueryStats_RejectsMalformedFrames(string hex) =>
+        Assert.ThrowsExactly<InvalidDataException>(() => XrayStatsClient.Parse(Convert.FromHexString(hex)));
+
+    [TestMethod]
     public void ParseStats_AttributesOnlyDesiredUsers()
     {
         var userId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
         var other = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
-        var json = $$"""{"stat":[{"name":"user>>>hypanel-{{userId:N}}>>>traffic>>>uplink","value":123},{"name":"user>>>hypanel-{{userId:N}}>>>traffic>>>downlink","value":456},{"name":"user>>>hypanel-{{other:N}}>>>traffic>>>uplink","value":999}]}""";
+        (string, long)[] stats = [($"user>>>hypanel-{userId:N}>>>traffic>>>uplink", 123),
+            ($"user>>>hypanel-{userId:N}>>>traffic>>>downlink", 456),
+            ($"user>>>hypanel-{other:N}>>>traffic>>>uplink", 999)];
 
-        var result = XrayProvider.ParseStats(json, [new BackendUser(userId, ClientId)], DateTimeOffset.UtcNow);
+        var result = XrayProvider.ParseStats(stats, [new BackendUser(userId, ClientId)], DateTimeOffset.UtcNow);
 
         Assert.AreEqual(1, result.Count);
         Assert.AreEqual(userId, result[0].UserId);
@@ -377,9 +398,11 @@ public sealed class XrayProviderTests
     [TestMethod]
     public void StatsOfAllLinesAddUpPerUser()
     {
-        var json = $$"""{"stat":[{"name":"user>>>hypanel-{{UserId:N}}>>>traffic>>>uplink","value":10},{"name":"user>>>hypanel-{{UserId:N}}-{{RouteId:N}}>>>traffic>>>uplink","value":5},{"name":"user>>>hypanel-{{UserId:N}}-{{RouteId:N}}>>>traffic>>>downlink","value":7}]}""";
+        (string, long)[] stats = [($"user>>>hypanel-{UserId:N}>>>traffic>>>uplink", 10),
+            ($"user>>>hypanel-{UserId:N}-{RouteId:N}>>>traffic>>>uplink", 5),
+            ($"user>>>hypanel-{UserId:N}-{RouteId:N}>>>traffic>>>downlink", 7)];
 
-        var traffic = XrayProvider.ParseStats(json, [new BackendUser(UserId, ClientId)], DateTimeOffset.UnixEpoch).Single();
+        var traffic = XrayProvider.ParseStats(stats, [new BackendUser(UserId, ClientId)], DateTimeOffset.UnixEpoch).Single();
 
         Assert.AreEqual(15, traffic.UploadBytes);
         Assert.AreEqual(7, traffic.DownloadBytes);

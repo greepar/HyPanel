@@ -1,7 +1,8 @@
-using HyPanel.Agent.Backends.Mihomo;
+using System.Runtime.InteropServices;
 using HyPanel.Agent.Backends;
 using HyPanel.Agent.Backends.Hysteria2;
 using HyPanel.Agent.Backends.Infrastructure;
+using HyPanel.Agent.Backends.Mihomo;
 using HyPanel.Agent.Backends.Xray;
 using HyPanel.Agent.Networking;
 using HyPanel.Agent.Reconciliation;
@@ -19,52 +20,98 @@ public static class Program
             return;
         }
 
-        var builder = Host.CreateApplicationBuilder(args);
-        // Reports to the Windows service control manager when run by sc.exe (else Windows kills it: error 1053);
-        // a no-op everywhere else.
-        builder.Services.AddWindowsService(options => options.ServiceName = "HyPanelAgent");
+        if (OperatingSystem.IsWindows())
+        {
+            // Keep the service control manager handshake and Windows event logging.
+            var builder = Host.CreateApplicationBuilder(args);
+            builder.Services.AddWindowsService(options => options.ServiceName = "HyPanelAgent");
+            builder.Services.AddHostedService<WindowsWorker>();
+            await builder.Build().RunAsync();
+            return;
+        }
 
-        var enrollmentOptions = AgentEnrollmentOptions.FromConfiguration(builder.Configuration);
-        builder.Services.AddSingleton(enrollmentOptions);
-        builder.Services.AddSingleton<AgentCredentialStore>();
-        builder.Services.AddSingleton<IEnrollmentClient, EnrollmentClient>();
-        builder.Services.AddSingleton<AgentIdentityManager>();
-        builder.Services.AddSingleton(TimeProvider.System);
-        builder.Services.AddSingleton<HttpMessageHandler>(_ => new SocketsHttpHandler { AllowAutoRedirect = false });
-        builder.Services.AddSingleton(sp =>
-            new HttpClient(sp.GetRequiredService<HttpMessageHandler>(), disposeHandler: false)
-            {
-                Timeout = Timeout.InfiniteTimeSpan
-            });
-        builder.Services.AddSingleton<AgentStateStore>();
-        builder.Services.AddSingleton<AgentCommandStateStore>();
-        builder.Services.AddSingleton<AgentUsageStateStore>();
-        builder.Services.AddSingleton<AgentUpdateStateStore>();
-        builder.Services.AddSingleton<AgentUpdater>();
-        builder.Services.AddSingleton<NodeMetricsCollector>();
-        builder.Services.AddSingleton<PublicIpv4Resolver>();
-        builder.Services.AddSingleton<PublicIpv6Resolver>();
-        builder.Services.AddSingleton<UpstreamExitCountryProbe>();
-        builder.Services.AddSingleton<ProxyTester>();
-        builder.Services.AddSingleton<IBackendProvider, Hysteria2Provider>();
-        builder.Services.AddSingleton<IBackendProvider, XrayProvider>();
-        builder.Services.AddSingleton<IBackendProvider, XrayHysteria2Provider>();
-        builder.Services.AddSingleton<IBackendProvider, MihomoRealityProvider>();
-        builder.Services.AddSingleton<IBackendProvider, MihomoAnyTlsProvider>();
-        builder.Services.AddSingleton<IBackendProvider, MihomoShadowsocksProvider>();
-        builder.Services.AddSingleton<BackendProviderRegistry>();
-        builder.Services.AddSingleton<BackendBinaryManager>();
-        builder.Services.AddSingleton<BackendInstanceStore>();
-        builder.Services.AddSingleton<BackendProcessSupervisor>();
-        builder.Services.AddSingleton<UdpPortRelay>();
-        builder.Services.AddSingleton<TcpPortRelay>();
-        builder.Services.AddSingleton<PortHoppingManager>();
-        builder.Services.AddSingleton<FirewallManager>();
-        builder.Services.AddSingleton(_ => new AcmeChallengeResponder());
-        builder.Services.AddSingleton<ServiceLogCollector>();
-        builder.Services.AddSingleton<ServiceReconciler>();
-        builder.Services.AddHostedService<SyncWorker>();
+        using var stopping = new CancellationTokenSource();
+        void Stop(PosixSignalContext signal)
+        {
+            signal.Cancel = true;
+            stopping.Cancel();
+        }
+        using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Stop);
+        using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Stop);
+        using var quit = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, Stop);
+        using var config = new ConfigurationManager();
+        config.AddEnvironmentVariables("DOTNET_");
+        if (args.Length != 0) config.AddCommandLine(args);
+        var environment = config["environment"] ?? Environments.Production;
+        var root = config["contentRoot"] ?? Directory.GetCurrentDirectory();
+        var settings = $"appsettings.{environment}.json";
+        if (File.Exists(Path.Combine(root, "appsettings.json")) || File.Exists(Path.Combine(root, settings)))
+        {
+            config.SetBasePath(Path.GetFullPath(root))
+                .AddJsonFile("appsettings.json", optional: true)
+                .AddJsonFile(settings, optional: true);
+        }
+        config.AddEnvironmentVariables();
+        if (args.Length != 0) config.AddCommandLine(args);
+        try
+        {
+            await RunAsync(config, environment.Equals(Environments.Development, StringComparison.OrdinalIgnoreCase),
+                null, stopping.Cancel, stopping.Token);
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"Agent stopped: {exception.Message}");
+            Environment.ExitCode = 1;
+        }
+    }
 
-        await builder.Build().RunAsync();
+    private sealed class WindowsWorker(IConfiguration config, IHostEnvironment environment,
+        ILoggerFactory logs, IHostApplicationLifetime lifetime) : BackgroundService
+    {
+        protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+            Program.RunAsync(config, environment.IsDevelopment(), logs, lifetime.StopApplication, stoppingToken);
+    }
+
+    // Keep resource ownership here so shutdown drains supervised processes and listeners.
+    private static async Task RunAsync(IConfiguration config, bool development, ILoggerFactory? logs,
+        Action stopApplication, CancellationToken token)
+    {
+        ILogger<T> Log<T>() => logs?.CreateLogger<T>() ?? new AgentConsoleLogger<T>(config);
+        var options = AgentEnrollmentOptions.FromConfiguration(config);
+        var clock = TimeProvider.System;
+        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+            { Timeout = Timeout.InfiniteTimeSpan };
+        var credentials = new AgentCredentialStore(options, Log<AgentCredentialStore>());
+        var identity = new AgentIdentityManager(credentials, new EnrollmentClient(http), options, development,
+            Log<AgentIdentityManager>());
+        var state = new AgentStateStore(options);
+        var usage = new AgentUsageStateStore(options);
+        var updates = new AgentUpdateStateStore(options);
+        var instances = new BackendInstanceStore(options);
+        var providers = new BackendProviderRegistry([
+            new Hysteria2Provider(http, clock, instances),
+            new XrayProvider(clock),
+            new XrayHysteria2Provider(clock, instances),
+            new MihomoRealityProvider(http, clock),
+            new MihomoAnyTlsProvider(http, clock, instances),
+            new MihomoShadowsocksProvider(http, clock)
+        ]);
+        var binaries = new BackendBinaryManager(options, credentials, http, development, Log<BackendBinaryManager>(), clock);
+        await using var supervisor = new BackendProcessSupervisor(Log<BackendProcessSupervisor>());
+        using var udp = new UdpPortRelay(Log<UdpPortRelay>());
+        using var tcp = new TcpPortRelay(Log<TcpPortRelay>());
+        using var acme = new AcmeChallengeResponder();
+        var reconciler = new ServiceReconciler(providers, binaries, instances, supervisor, state, usage, clock,
+            Log<ServiceReconciler>());
+        var updater = new AgentUpdater(Log<AgentUpdater>(), http, updates, supervisor, reconciler, stopApplication);
+        var worker = new SyncWorker(Log<SyncWorker>(), identity, credentials, state, new AgentCommandStateStore(options),
+            usage, updates, updater, new NodeMetricsCollector(options, clock), new PublicIpv4Resolver(http, clock),
+            new PublicIpv6Resolver(clock), new UpstreamExitCountryProbe(Log<UpstreamExitCountryProbe>(), clock),
+            new ServiceLogCollector(supervisor, instances), reconciler, supervisor,
+            new PortHoppingManager(Log<PortHoppingManager>(), config, udp, providers), tcp,
+            new FirewallManager(Log<FirewallManager>(), options, time: clock), acme, new ProxyTester(Log<ProxyTester>()),
+            options, http, clock, stopApplication);
+        await worker.RunAsync(token);
     }
 }

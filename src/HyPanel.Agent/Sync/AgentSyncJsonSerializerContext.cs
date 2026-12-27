@@ -1,19 +1,21 @@
 using System.Text.Json.Serialization;
+using HyPanel.Agent.Backends.Infrastructure;
 using HyPanel.Agent.Updates;
 using HyPanel.Shared.Contracts;
 
 namespace HyPanel.Agent;
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, UseStringEnumConverter = true)]
+// Disk state and the wire protocol share the same contracts. Generate a single set of metadata for both.
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, UseStringEnumConverter = true,
+    GenerationMode = JsonSourceGenerationMode.Metadata)]
+[JsonSerializable(typeof(AgentEnrollmentRequest))]
+[JsonSerializable(typeof(AgentEnrollmentResponse))]
+[JsonSerializable(typeof(AgentSyncRequest))]
+[JsonSerializable(typeof(AgentSyncResponse))]
+[JsonSerializable(typeof(AgentWatchResponse))]
+[JsonSerializable(typeof(BackendInstanceMetadata))]
 [JsonSerializable(typeof(AgentLocalState))]
-[JsonSerializable(typeof(NodeDesiredState))]
 [JsonSerializable(typeof(AgentCommandStoreState))]
 [JsonSerializable(typeof(AgentUsageStoreState))]
-[JsonSerializable(typeof(AgentCommandResult))]
-[JsonSerializable(typeof(AgentCommandResult[]))]
-[JsonSerializable(typeof(UsageBatch))]
-[JsonSerializable(typeof(UsageBatch[]))]
-[JsonSerializable(typeof(UserTrafficCounter))]
-[JsonSerializable(typeof(UserTrafficCounter[]))]
 [JsonSerializable(typeof(AgentUpdateLocalState))]
 internal sealed partial class AgentSyncJsonSerializerContext : JsonSerializerContext;

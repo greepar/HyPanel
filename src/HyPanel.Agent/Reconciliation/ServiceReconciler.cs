@@ -28,6 +28,9 @@ public sealed class ServiceReconciler(
     private readonly ConcurrentDictionary<Guid, string> reportedFailures = new();
     // Panel-assigned control port each service's local port was chosen for (see WithLocalControlPortAsync).
     private readonly ConcurrentDictionary<Guid, int> assignedControlPorts = new();
+    // Only the serialized reconciliation loop owns these entries. Never reuse a cached context to start a process.
+    private readonly Dictionary<Guid, (BackendInstanceMetadata Metadata, long CheckedAt)> healthy = [];
+    private static readonly TimeSpan HealthInterval = TimeSpan.FromMinutes(1);
     private readonly SemaphoreSlim applyGate = new(1, 1);
 
     public IReadOnlyList<ServiceRuntimeState> GetRuntimeStates() =>
@@ -42,6 +45,7 @@ public sealed class ServiceReconciler(
         await applyGate.WaitAsync(cancellationToken);
         try
         {
+            healthy.Clear();
             PreflightResult preflight;
             try
             {
@@ -216,25 +220,32 @@ public sealed class ServiceReconciler(
         }
     }
 
-    public async Task RefreshRuntimeStatesAsync(CancellationToken cancellationToken)
+    public async Task RefreshRuntimeStatesAsync(AgentLocalState state, CancellationToken cancellationToken)
     {
+        var samples = new List<(Guid ServiceId, IReadOnlyList<BackendUserTraffic> Traffic)>();
         foreach (var item in runtimeStates.ToArray())
         {
             try
             {
-                var metadata = await instanceStore.TryLoadAsync(item.Key, cancellationToken);
+                var process = processSupervisor.GetStatus(item.Key, includeLogs: false);
+                var known = healthy.TryGetValue(item.Key, out var cached)
+                    && process.Status == ServiceRuntimeStatus.Running && item.Value.Status == ServiceRuntimeStatus.Running
+                    && timeProvider.GetElapsedTime(cached.CheckedAt) < HealthInterval;
+                if (!known) healthy.Remove(item.Key);
+                var metadata = known ? cached.Metadata : await instanceStore.TryLoadAsync(item.Key, cancellationToken);
                 if (metadata is null || !providers.TryGet(metadata.DesiredState.BackendType, out var provider))
                 {
                     continue;
                 }
 
-                var process = processSupervisor.GetStatus(item.Key);
                 BackendTrafficSnapshot? traffic = item.Value.Traffic;
-                var state = await stateStore.LoadAsync(cancellationToken);
                 var artifact = FindArtifact(state.DesiredState, metadata.DesiredState);
                 if (artifact is not null)
                 {
-                    var binaryPath = await binaryManager.EnsureAsync(artifact, cancellationToken);
+                    // Recovery and probes that launch a CLI always verify before execution.
+                    var binaryPath = process.Status == ServiceRuntimeStatus.Running && provider.CanProbeWithoutExecution
+                        ? await binaryManager.EnsureForProbeAsync(artifact, cancellationToken)
+                        : await binaryManager.EnsureAsync(artifact, cancellationToken);
                     var context = CreateContext(metadata.DesiredState, metadata.ConfigFileName, binaryPath);
                     if (metadata.DesiredState.Enabled && process.Status != ServiceRuntimeStatus.Running)
                     {
@@ -242,8 +253,10 @@ public sealed class ServiceReconciler(
                             cancellationToken);
                         continue;
                     }
-                    var health = await provider.CheckHealthAsync(context, cancellationToken);
-                    if (!health.IsHealthy && process.Status == ServiceRuntimeStatus.Running)
+                    var isHealthy = known || (await provider.CheckHealthAsync(context, cancellationToken)).IsHealthy;
+                    if (isHealthy && !known && process.Status == ServiceRuntimeStatus.Running)
+                        healthy[item.Key] = (metadata, timeProvider.GetTimestamp());
+                    if (!isHealthy && process.Status == ServiceRuntimeStatus.Running)
                     {
                         await processSupervisor.StopAsync(item.Key, StopTimeout, cancellationToken);
                         RegisterRecoveryFailure(item.Key, RecoveryKey(metadata));
@@ -255,11 +268,11 @@ public sealed class ServiceReconciler(
                     var userTraffic = await provider.CollectUserTrafficAsync(context, cancellationToken);
                     if (userTraffic.Count > 0)
                     {
-                        await usageStateStore.RecordCumulativeAsync(item.Key, userTraffic, cancellationToken);
+                        samples.Add((item.Key, userTraffic));
                         traffic = new BackendTrafficSnapshot(userTraffic.Sum(value => value.UploadBytes),
                             userTraffic.Sum(value => value.DownloadBytes), userTraffic.Max(value => value.ObservedAt));
                     }
-                    var status = process.Status == ServiceRuntimeStatus.Running && health.IsHealthy
+                    var status = process.Status == ServiceRuntimeStatus.Running && isHealthy
                         ? ServiceRuntimeStatus.Running
                         : process.Status == ServiceRuntimeStatus.Running
                             ? ServiceRuntimeStatus.Failed
@@ -295,6 +308,16 @@ public sealed class ServiceReconciler(
                 logger.LogWarning("Runtime refresh failed for service {ServiceId}.", item.Key);
                 SetFailed(item.Key, "runtime_refresh_failed");
             }
+        }
+        try
+        {
+            await usageStateStore.RecordCumulativeAsync(samples, cancellationToken);
+        }
+        catch (Exception exception) when (IsExpectedFailure(exception))
+        {
+            // Continue sending pending batches even if the queue is full. No baseline advanced.
+            logger.LogWarning(exception, "Could not persist traffic counters.");
+            foreach (var sample in samples) SetFailed(sample.ServiceId, "runtime_refresh_failed");
         }
     }
 

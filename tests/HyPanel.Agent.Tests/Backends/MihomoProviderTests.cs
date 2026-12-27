@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HyPanel.Agent.Backends;
 using HyPanel.Agent.Backends.Infrastructure;
 using HyPanel.Agent.Backends.Mihomo;
 using HyPanel.Shared.Contracts;
@@ -224,6 +225,49 @@ public sealed class MihomoProviderTests
             map.GetProperty(ServiceRoute.UserTag(UserId, route)).GetString());
     }
 
+    private sealed class SnapshotHandler(string body) : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.AreEqual("http://127.0.0.1:20000/connections", request.RequestUri!.AbsoluteUri);
+            Assert.AreEqual("Bearer", request.Headers.Authorization!.Scheme);
+            Requests++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(body)
+            });
+        }
+    }
+
+    [TestMethod]
+    public async Task SingleUserReadsProcessTotalsWithoutMaterializingConnections()
+    {
+        using var handler = new SnapshotHandler("""{"uploadTotal":123,"downloadTotal":456,"connections":[{"upload":"ignored"}]}""");
+        using var http = new HttpClient(handler);
+        var provider = new MihomoRealityProvider(http, TimeProvider.System);
+        var desired = Reality() with { Users = [new BackendUser(UserId, Credential)] };
+        var context = new BackendInstanceContext(desired, Directory, "unused", "unused");
+        var sample = (await provider.CollectUserTrafficAsync(context, CancellationToken.None)).Single();
+        Assert.AreEqual(UserId, sample.UserId);
+        Assert.AreEqual(123L, sample.UploadBytes);
+        Assert.AreEqual(456L, sample.DownloadBytes);
+        var empty = context with { DesiredState = desired with { Users = [] } };
+        Assert.AreEqual(0, (await provider.CollectUserTrafficAsync(empty, CancellationToken.None)).Count);
+        Assert.AreEqual(1, handler.Requests);
+    }
+
+    [TestMethod]
+    public async Task SingleUserMissingTotalsDoesNotResetAccounting()
+    {
+        using var handler = new SnapshotHandler("""{"connections":[]}""");
+        using var http = new HttpClient(handler);
+        var provider = new MihomoRealityProvider(http, TimeProvider.System);
+        var desired = Reality() with { Users = [new BackendUser(UserId, Credential)] };
+        var context = new BackendInstanceContext(desired, Directory, "unused", "unused");
+        Assert.AreEqual(0, (await provider.CollectUserTrafficAsync(context, CancellationToken.None)).Count);
+    }
+
     [TestMethod]
     public void TrackerCountsOpenConnectionsAndHandsClosedBytesToTheirUser()
     {
@@ -253,6 +297,23 @@ public sealed class MihomoProviderTests
         var totals = tracker.Observe(Snapshot(20, 30, ("1", "a", 20, 30)), Of);
 
         Assert.AreEqual((520L, 530L), totals[UserId]);
+    }
+
+    [TestMethod]
+    public void TrackerDropsOldConnectionsAfterABurstAndCountsReusedIdsFromZero()
+    {
+        var tracker = new MihomoTrafficTracker();
+        Guid? Of(string? name) => name == "a" ? UserId : OtherId;
+        var burst = Snapshot(2048, 4096,
+            [.. Enumerable.Range(0, 2048).Select(i => (i.ToString(), "a", 1L, 2L))]);
+        tracker.Observe(burst, Of);
+        tracker.Observe(burst, Of);
+        tracker.Observe(Snapshot(2048, 4096), Of);
+        tracker.Observe(Snapshot(2048, 4096), Of);
+        var totals = tracker.Observe(Snapshot(2049, 4098, ("0", "b", 1, 2)), Of);
+
+        Assert.AreEqual((2048L, 4096L), totals[UserId]);
+        Assert.AreEqual((1L, 2L), totals[OtherId]);
     }
 
     private static MihomoConnections Snapshot(long upload, long download,

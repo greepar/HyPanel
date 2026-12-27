@@ -1,8 +1,6 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HyPanel.Shared.Contracts;
@@ -36,7 +34,7 @@ internal readonly record struct XrayClientIdentity(Guid UserId, string Credentia
 internal abstract class XrayEngineProvider<TConfig>(TimeProvider timeProvider) : IBackendProvider, IConfigTestingBackend
     where TConfig : class, IXrayServiceConfig
 {
-    private const int MaximumStatsOutputBytes = 1024 * 1024;
+    public bool CanProbeWithoutExecution => true;
 
     public abstract string BackendType { get; }
 
@@ -158,64 +156,18 @@ internal abstract class XrayEngineProvider<TConfig>(TimeProvider timeProvider) :
     public async ValueTask<IReadOnlyList<BackendUserTraffic>> CollectUserTrafficAsync(BackendInstanceContext instance,
         CancellationToken cancellationToken)
     {
-        if (instance.DesiredState.ControlPort is null) return [];
-        var start = new ProcessStartInfo(instance.BinaryPath)
-        {
-            WorkingDirectory = instance.InstanceDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        start.ArgumentList.Add("api");
-        start.ArgumentList.Add("statsquery");
-        start.ArgumentList.Add($"--server=127.0.0.1:{instance.DesiredState.ControlPort.Value}");
-        start.ArgumentList.Add("--pattern=user>>>");
-        using var process = new Process();
-        process.StartInfo = start;
-        if (!process.Start()) return [];
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        try
-        {
-            var outputTask = ReadBoundedAsync(process.StandardOutput, MaximumStatsOutputBytes, timeout.Token);
-            var errorTask = ReadBoundedAsync(process.StandardError, 4096, timeout.Token);
-            await process.WaitForExitAsync(timeout.Token);
-            var output = await outputTask;
-            _ = await errorTask;
-            if (process.ExitCode != 0 || output is null) return [];
-            return ParseStats(output, instance.DesiredState.Users, timeProvider.GetUtcNow());
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            TryKill(process);
+        if (instance.DesiredState.ControlPort is not { } port || instance.DesiredState.Users is not { Count: > 0 } users)
             return [];
-        }
-        catch
-        {
-            TryKill(process);
-            throw;
-        }
+        var stats = await XrayStatsClient.QueryAsync(port, cancellationToken);
+        return stats.Count == 0 ? [] : ParseStats(stats, users, timeProvider.GetUtcNow());
     }
 
-    /// <summary>Per-user traffic from <c>xray api statsquery</c>; a user's lines add up.</summary>
-    internal static IReadOnlyList<BackendUserTraffic> ParseStats(string json, IReadOnlyList<BackendUser>? desiredUsers,
-        DateTimeOffset observedAt)
+    internal static IReadOnlyList<BackendUserTraffic> ParseStats(IEnumerable<(string Name, long Value)> stats,
+        IReadOnlyList<BackendUser> desiredUsers, DateTimeOffset observedAt)
     {
-        if (desiredUsers is null) return [];
-        XrayStatsQueryResult? result;
-        try
-        {
-            result = JsonSerializer.Deserialize(json, XrayStatsJsonSerializerContext.Default.XrayStatsQueryResult);
-        }
-        catch (JsonException)
-        {
-            return [];
-        }
-
         var allowed = desiredUsers.Select(user => user.UserId).ToHashSet();
         var counters = new Dictionary<Guid, (long Upload, long Download)>();
-        foreach (var stat in result?.Stat ?? [])
+        foreach (var stat in stats)
         {
             if (stat.Value < 0 || !TryParseStatName(stat.Name, out var userId, out var upload) || !allowed.Contains(userId))
                 continue;
@@ -311,31 +263,4 @@ internal abstract class XrayEngineProvider<TConfig>(TimeProvider timeProvider) :
 
     private static BackendValidationResult Invalid(string errorCode, string errorMessage) =>
         new(false, [], [], errorCode, errorMessage);
-
-    private static async Task<string?> ReadBoundedAsync(StreamReader reader, int maximumBytes,
-        CancellationToken cancellationToken)
-    {
-        var buffer = new char[4096];
-        var builder = new StringBuilder();
-        var bytes = 0;
-        while (true)
-        {
-            var read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken);
-            if (read == 0) return builder.ToString();
-            bytes += Encoding.UTF8.GetByteCount(buffer.AsSpan(0, read));
-            if (bytes > maximumBytes) return null;
-            builder.Append(buffer, 0, read);
-        }
-    }
-
-    private static void TryKill(Process process)
-    {
-        try
-        {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-        }
-        catch (InvalidOperationException)
-        {
-        }
-    }
 }

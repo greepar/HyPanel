@@ -6,6 +6,30 @@ namespace HyPanel.Agent.Tests;
 [TestClass]
 public sealed class NodeMetricsCollectorTests
 {
+    private sealed class Clock : TimeProvider
+    {
+        public long Seconds { get; set; }
+        public override long GetTimestamp() => Seconds;
+        public override long TimestampFrequency => 1;
+    }
+
+    [TestMethod]
+    public void Collect_CoalescesEarlyWakeupsAndInvalidatesPortsOnChange()
+    {
+        var clock = new Clock();
+        var collector = new NodeMetricsCollector(new AgentEnrollmentOptions(null, null, Path.GetTempPath()), clock);
+        var initial = collector.Collect();
+        clock.Seconds = 2;
+        Assert.AreSame(initial, collector.Collect());
+        clock.Seconds = 8;
+        var next = collector.Collect();
+        Assert.AreNotSame(initial, next);
+        Assert.AreSame(initial.ListeningTcpPorts, next.ListeningTcpPorts);
+        Assert.AreSame(initial.ListeningUdpPorts, next.ListeningUdpPorts);
+        collector.Invalidate();
+        Assert.AreNotSame(next, collector.Collect());
+    }
+
     [TestMethod]
     public void Collect_ContinuousSamplesRemainWithinFrozenBounds()
     {

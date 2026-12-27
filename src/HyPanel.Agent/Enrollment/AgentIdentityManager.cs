@@ -6,7 +6,7 @@ public sealed class AgentIdentityManager(
     AgentCredentialStore credentialStore,
     IEnrollmentClient enrollmentClient,
     AgentEnrollmentOptions options,
-    IHostEnvironment hostEnvironment,
+    bool isDevelopment,
     ILogger<AgentIdentityManager> logger)
 {
     public async Task<AgentCredentials> EnsureIdentityAsync(CancellationToken cancellationToken)
@@ -18,7 +18,7 @@ public sealed class AgentIdentityManager(
             return existingCredentials;
         }
 
-        var panelBaseUri = ValidatePanelUrl(options.PanelUrl, hostEnvironment.IsDevelopment());
+        var panelBaseUri = ValidatePanelUrl(options.PanelUrl, isDevelopment);
         if (string.IsNullOrWhiteSpace(options.EnrollmentToken))
         {
             throw new InvalidOperationException(

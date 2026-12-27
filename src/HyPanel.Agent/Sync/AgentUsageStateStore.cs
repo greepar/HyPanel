@@ -48,51 +48,54 @@ public sealed class AgentUsageStateStore(AgentEnrollmentOptions options)
         }
     }
 
-    public async Task RecordCumulativeAsync(Guid serviceId, IReadOnlyList<BackendUserTraffic> observations,
+    public Task RecordCumulativeAsync(Guid serviceId, IReadOnlyList<BackendUserTraffic> observations,
+        CancellationToken cancellationToken) => RecordCumulativeAsync([(serviceId, observations)], cancellationToken);
+
+    /// <summary>Commit one poll atomically, keeping each service's deltas in its own bounded batch.</summary>
+    internal async Task RecordCumulativeAsync(
+        IReadOnlyList<(Guid ServiceId, IReadOnlyList<BackendUserTraffic> Traffic)> samples,
         CancellationToken cancellationToken)
     {
-        if (serviceId == Guid.Empty || observations is null) throw new ArgumentException("Invalid traffic observations.");
+        if (samples.Count == 0) return;
         await EnsureLoadedAsync(cancellationToken);
         await stateGate.WaitAsync(cancellationToken);
         try
         {
             var counters = lastObserved.ToDictionary(item => (item.ServiceId, item.UserId));
-            var deltas = new List<UserUsageDelta>();
-            foreach (var observation in observations)
+            var batches = pendingBatches.ToList();
+            var changed = false;
+            foreach (var (serviceId, observations) in samples)
             {
-                if (observation.UserId == Guid.Empty || observation.UploadBytes < 0 || observation.DownloadBytes < 0)
-                    throw new InvalidOperationException("A backend returned invalid traffic counters.");
-                counters.TryGetValue((serviceId, observation.UserId), out var previous);
-                if (previous is not null)
+                if (serviceId == Guid.Empty || observations is null) throw new ArgumentException("Invalid traffic observations.");
+                var deltas = new List<UserUsageDelta>();
+                foreach (var observation in observations)
                 {
-                    var upload = observation.UploadBytes >= previous.UploadBytes
-                        ? observation.UploadBytes - previous.UploadBytes
-                        : 0;
-                    var download = observation.DownloadBytes >= previous.DownloadBytes
-                        ? observation.DownloadBytes - previous.DownloadBytes
-                        : 0;
-                    if (upload > 0 || download > 0)
-                        deltas.Add(new UserUsageDelta(observation.UserId, serviceId, upload, download));
+                    if (observation.UserId == Guid.Empty || observation.UploadBytes < 0 || observation.DownloadBytes < 0)
+                        throw new InvalidOperationException("A backend returned invalid traffic counters.");
+                    counters.TryGetValue((serviceId, observation.UserId), out var previous);
+                    if (previous is not null)
+                    {
+                        if (observation.UploadBytes == previous.UploadBytes &&
+                            observation.DownloadBytes == previous.DownloadBytes) continue;
+                        var upload = Math.Max(0, observation.UploadBytes - previous.UploadBytes);
+                        var download = Math.Max(0, observation.DownloadBytes - previous.DownloadBytes);
+                        if (upload > 0 || download > 0)
+                            deltas.Add(new UserUsageDelta(observation.UserId, serviceId, upload, download));
+                    }
+                    changed = true;
+                    counters[(serviceId, observation.UserId)] = new UserTrafficCounter(observation.UserId, serviceId,
+                        observation.UploadBytes, observation.DownloadBytes);
                 }
-                counters[(serviceId, observation.UserId)] = new UserTrafficCounter(observation.UserId, serviceId,
-                    observation.UploadBytes, observation.DownloadBytes);
-            }
 
-            var batches = pendingBatches;
-            if (deltas.Count > 0)
-            {
-                if (batches.Count >= MaxPendingBatches)
-                    throw new InvalidOperationException("The pending usage queue is full.");
-                batches =
-                [
-                    .. batches,
-                    new UsageBatch(Guid.NewGuid(),
-                        observations.Max(item => item.ObservedAt), deltas),
-                ];
+                if (deltas.Count > 0)
+                {
+                    if (batches.Count >= MaxPendingBatches)
+                        throw new InvalidOperationException("The pending usage queue is full.");
+                    batches.Add(new UsageBatch(Guid.NewGuid(), observations.Max(item => item.ObservedAt), deltas));
+                }
             }
+            if (!changed) return;
             var observed = counters.Values.OrderBy(item => item.ServiceId).ThenBy(item => item.UserId).ToArray();
-            // Idle services report the same counters every sync; rewriting the file then only wears the disk.
-            if (deltas.Count == 0 && observed.SequenceEqual(lastObserved)) return;
             var state = new AgentUsageStoreState(batches, observed);
             ValidateState(state);
             await PersistAsync(state, cancellationToken);
@@ -207,6 +210,7 @@ public sealed class AgentUsageStateStore(AgentEnrollmentOptions options)
         IReadOnlyList<Guid>? acceptedBatchIds, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(sentSnapshot);
+        if (acceptedBatchIds is { Count: 0 }) return;
         ValidateAcknowledgements(sentSnapshot, acceptedBatchIds);
         await EnsureLoadedAsync(cancellationToken);
 
