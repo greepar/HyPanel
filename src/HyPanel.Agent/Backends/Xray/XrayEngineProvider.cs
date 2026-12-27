@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using HyPanel.Shared.Contracts;
 using HyPanel.Shared.Networking;
+using HyPanel.Shared.Versioning;
 
 namespace HyPanel.Agent.Backends.Xray;
 
@@ -98,13 +99,16 @@ internal abstract class XrayEngineProvider<TConfig>(TimeProvider timeProvider) :
                         ServiceRoute.UserTag(user.UserId, route.Id)))))
             .ToArray();
         var ipv4Only = config.Ipv4Only == true;
-        var outbounds = XrayOutbound.Create(config.ProxyOrNull(), ipv4Only).ToList();
+        // Xray 26.12.22 removed the nested HTTP and SOCKS outbound format.
+        var flatProxy = SemanticVersion.TryParse(desiredState.BackendVersion, out var version)
+            && version.CompareTo(new SemanticVersion(26, 12, 22, null)) >= 0;
+        var outbounds = XrayOutbound.Create(config.ProxyOrNull(), ipv4Only, flatProxy).ToList();
         var rules = new List<XrayRoutingRule>();
         foreach (var route in routes)
         {
             var tag = $"route-{route.Id:N}";
             // Before the trailing blackhole, which stays last.
-            outbounds.Insert(outbounds.Count - 1, XrayOutbound.For(route.ProxyOrNull(), tag, ipv4Only));
+            outbounds.Insert(outbounds.Count - 1, XrayOutbound.For(route.ProxyOrNull(), tag, ipv4Only, flatProxy));
             string[] routeUsers = [.. users.Where(user => user.Admits(route.ProxyOrNull() is not null))
                 .Select(user => ServiceRoute.UserTag(user.UserId, route.Id))];
             if (routeUsers.Length > 0)

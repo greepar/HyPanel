@@ -22,12 +22,48 @@ public sealed class XrayProviderTests
         (user is null ? "" : $",\"upstreamProxyUsername\":\"{user}\"") +
         (password is null ? "" : $",\"upstreamProxyPassword\":\"{password}\"") + "}";
 
-    private async Task<JsonElement> RenderOutboundsAsync(string config)
+    private async Task<JsonElement> RenderOutboundsAsync(string config, string version = "25.1.30")
     {
-        var desired = CreateDesiredState(configJson: config);
+        var desired = CreateDesiredState(configJson: config) with { BackendVersion = version };
         Assert.IsTrue((await provider.ValidateAsync(desired, CancellationToken.None)).IsValid);
         var document = JsonDocument.Parse((await provider.RenderConfigAsync(desired, CancellationToken.None)).Content);
         return document.RootElement.GetProperty("outbounds").Clone();
+    }
+
+    [TestMethod]
+    [DataRow("http", "http")]
+    [DataRow("https", "http")]
+    [DataRow("socks5", "socks")]
+    public async Task ModernProxyOutboundsUseFlatCredentials(string type, string protocol)
+    {
+        var config = WithProxy(CreateConfigJson(), type, port: 8080);
+        var outbound = (await RenderOutboundsAsync(config, "26.12.22"))[0];
+        Assert.AreEqual(protocol, outbound.GetProperty("protocol").GetString());
+        var settings = outbound.GetProperty("settings");
+        Assert.IsFalse(settings.TryGetProperty("servers", out _));
+        Assert.AreEqual("p.webshare.io", settings.GetProperty("address").GetString());
+        Assert.AreEqual(8080, settings.GetProperty("port").GetInt32());
+        Assert.AreEqual("user", settings.GetProperty("user").GetString());
+        Assert.AreEqual("p@ss", settings.GetProperty("pass").GetString());
+        if (type == "https")
+            Assert.AreEqual("p.webshare.io", outbound.GetProperty("streamSettings").GetProperty("tlsSettings")
+                .GetProperty("serverName").GetString());
+    }
+
+    [TestMethod]
+    public async Task ModernHttpRouteOmitsAbsentCredentialsAndKeepsDirectDefault()
+    {
+        var route = WithProxy($$"""{"id":"{{RouteId}}","name":"test"}""", "http", user: null, password: null);
+        var config = CreateConfigJson()[..^1] + ",\"routes\":[" + route + "]}";
+        var outbounds = await RenderOutboundsAsync(config, "27.1.1");
+        Assert.AreEqual("freedom", outbounds[0].GetProperty("protocol").GetString());
+        Assert.AreEqual($"route-{RouteId:N}", outbounds[1].GetProperty("tag").GetString());
+        var settings = outbounds[1].GetProperty("settings");
+        Assert.AreEqual("p.webshare.io", settings.GetProperty("address").GetString());
+        Assert.AreEqual(80, settings.GetProperty("port").GetInt32());
+        Assert.IsFalse(settings.TryGetProperty("servers", out _));
+        Assert.IsFalse(settings.TryGetProperty("user", out _));
+        Assert.IsFalse(settings.TryGetProperty("pass", out _));
     }
 
     [TestMethod]

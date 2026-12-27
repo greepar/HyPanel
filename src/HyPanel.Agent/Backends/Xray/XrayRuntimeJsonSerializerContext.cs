@@ -122,11 +122,11 @@ internal sealed class XrayOutbound
     /// Xray sends everything through the first outbound: the upstream proxy when one is configured (it fails closed,
     /// there is no fallback to a direct connection), otherwise a direct connection.
     /// </summary>
-    public static XrayOutbound[] Create(UpstreamProxy? proxy, bool ipv4Only = false) =>
-        [For(proxy, proxy is null ? "direct" : "upstream", ipv4Only), new XrayOutbound { Protocol = "blackhole", Tag = "blocked" }];
+    public static XrayOutbound[] Create(UpstreamProxy? proxy, bool ipv4Only, bool flatProxy) =>
+        [For(proxy, proxy is null ? "direct" : "upstream", ipv4Only, flatProxy), new XrayOutbound { Protocol = "blackhole", Tag = "blocked" }];
 
     /// <summary>One way out: a direct connection, or through the proxy (failing closed when it is down).</summary>
-    public static XrayOutbound For(UpstreamProxy? proxy, string tag, bool ipv4Only = false)
+    public static XrayOutbound For(UpstreamProxy? proxy, string tag, bool ipv4Only, bool flatProxy)
     {
         if (proxy is null)
             return new XrayOutbound
@@ -135,17 +135,28 @@ internal sealed class XrayOutbound
                 Tag = tag,
                 Settings = ipv4Only ? new XrayProxyOutboundSettings { DomainStrategy = "UseIPv4" } : null
             };
-        var server = new XrayProxyServer
-        {
-            Address = proxy.Host,
-            Port = proxy.Port,
-            Users = proxy.Username is null ? null : [new XrayProxyUser { User = proxy.Username, Pass = proxy.Password ?? "" }]
-        };
+        var settings = flatProxy
+            ? new XrayProxyOutboundSettings
+            {
+                Address = proxy.Host,
+                Port = proxy.Port,
+                User = proxy.Username,
+                Pass = proxy.Username is null ? null : proxy.Password ?? ""
+            }
+            : new XrayProxyOutboundSettings
+            {
+                Servers = [new XrayProxyServer
+                {
+                    Address = proxy.Host,
+                    Port = proxy.Port,
+                    Users = proxy.Username is null ? null : [new XrayProxyUser { User = proxy.Username, Pass = proxy.Password ?? "" }]
+                }]
+            };
         return new XrayOutbound
         {
             Protocol = proxy.Type == UpstreamProxy.Socks5 ? "socks" : "http",
             Tag = tag,
-            Settings = new XrayProxyOutboundSettings { Servers = [server] },
+            Settings = settings,
             StreamSettings = proxy.Type == UpstreamProxy.Https
                 ? new XrayOutboundStream { Security = "tls", TlsSettings = new XrayTlsSettings { ServerName = proxy.Host } }
                 : null
@@ -153,9 +164,17 @@ internal sealed class XrayOutbound
     }
 }
 
-/// <summary>Outbound settings: <see cref="Servers"/> for a proxy, <see cref="DomainStrategy"/> for a direct exit.</summary>
+/// <summary>Flat or legacy proxy settings, or a domain strategy for a direct exit.</summary>
 internal sealed class XrayProxyOutboundSettings
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Address { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Port { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? User { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Pass { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public XrayProxyServer[]? Servers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
