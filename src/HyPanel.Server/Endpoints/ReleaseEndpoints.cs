@@ -96,7 +96,7 @@ internal static class ReleaseEndpoints
 
         if (request.Platform is not ("unix" or "powershell" or "docker"))
         {
-            return Results.BadRequest();
+            return InstallError("不支持该安装平台，请选择 Unix、PowerShell 或 Docker。");
         }
 
         if (await repository.GetNodeAsync(nodeId, cancellationToken) is null)
@@ -104,13 +104,12 @@ internal static class ReleaseEndpoints
             return Results.NotFound();
         }
 
-        if (!TryGetBaseUrl(httpRequest, environment, out var baseUrl))
-        {
-            return Results.BadRequest();
-        }
-        // A configured panel address wins, so nodes enrol against the long-term domain rather than whatever
-        // address the admin happens to have open.
-        baseUrl = (await repository.GetGlobalSettingsAsync(cancellationToken)).PanelUrl ?? baseUrl;
+        var configured = (await repository.GetGlobalSettingsAsync(cancellationToken)).PanelUrl;
+        var baseUrl = ResolveInstallUrl(configured, httpRequest, environment.IsProduction());
+        if (baseUrl is null)
+            return InstallError(string.IsNullOrWhiteSpace(configured)
+                ? "无法确认面板的 HTTPS 地址。请在「设置」中填写面板地址，或检查反向代理的 X-Forwarded-Proto 和 Host。"
+                : "面板地址无效。请在「设置」中填写不带路径的 HTTPS 地址。");
 
         var token = await enrollmentService.IssueTokenAsync(nodeId, EnrollmentTokenLifetime, cancellationToken);
         if (request.Platform == "docker")
@@ -129,26 +128,32 @@ internal static class ReleaseEndpoints
             ServerJsonSerializerContext.Default.InstallCommandResponse);
     }
 
-    private static bool TryGetBaseUrl(HttpRequest request, IHostEnvironment environment, out string baseUrl)
+    private static IResult InstallError(string message) =>
+        Results.Json(new ApiErrorResponse(message), ServerJsonSerializerContext.Default.ApiErrorResponse,
+            statusCode: StatusCodes.Status400BadRequest);
+
+    internal static string? ResolveInstallUrl(string? configured, HttpRequest request, bool production)
     {
-        baseUrl = string.Empty;
-        if ((environment.IsProduction() &&
+        // TLS may terminate at a proxy. Prefer the administrator's validated public origin.
+        if (!string.IsNullOrWhiteSpace(configured))
+            return PanelAddress.TryNormalize(configured, out var origin) ? origin : null;
+
+        if ((production &&
              !string.Equals(request.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             || !Uri.CheckSchemeName(request.Scheme)
             || !request.Host.HasValue)
         {
-            return false;
+            return null;
         }
 
         try
         {
             var builder = new UriBuilder(request.Scheme, request.Host.Host, request.Host.Port ?? -1);
-            baseUrl = builder.Uri.GetLeftPart(UriPartial.Authority);
-            return true;
+            return builder.Uri.GetLeftPart(UriPartial.Authority);
         }
         catch (UriFormatException)
         {
-            return false;
+            return null;
         }
     }
 

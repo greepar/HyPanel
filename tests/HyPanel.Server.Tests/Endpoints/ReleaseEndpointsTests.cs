@@ -1,5 +1,6 @@
 using HyPanel.Server.Endpoints;
 using HyPanel.Server.Releases;
+using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace HyPanel.Server.Tests.Endpoints;
@@ -8,6 +9,21 @@ namespace HyPanel.Server.Tests.Endpoints;
 public sealed class ReleaseEndpointsTests
 {
     private const string Token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    [TestMethod]
+    [DataRow("https://panel.example:8443/", "http", "https://panel.example:8443")]
+    [DataRow("https://panel.example", "https", "https://panel.example")]
+    [DataRow(null, "https", "https://internal.example:8080")]
+    [DataRow(null, "http", null)]
+    [DataRow("http://panel.example", "https", null)]
+    public void InstallUrlUsesConfiguredHttpsOriginBeforeProxyRequest(string? configured, string scheme, string? expected)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.Host = new HostString("internal.example", 8080);
+        request.Scheme = scheme;
+        request.Headers["X-Forwarded-Proto"] = "https";
+        Assert.AreEqual(expected, ReleaseEndpoints.ResolveInstallUrl(configured, request, production: true));
+    }
 
     [TestMethod]
     public void InstallCode_IsSixDigitsAndCanBeConsumedOnlyOnce()

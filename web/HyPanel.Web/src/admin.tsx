@@ -836,9 +836,7 @@ function NodesPage({ api, setError }: PageProps) {
         previousAgentId: nodes.find((item) => item.id === node.id)?.agentId ?? null,
       });
     } catch (reason) {
-      setError(reason instanceof ApiError && reason.status === 400
-        ? "无法生成安装命令。请使用 HTTPS 访问 Panel，并确认反向代理传递了 X-Forwarded-Proto。"
-        : messageFor(reason, "无法生成安装命令"));
+      setError(messageFor(reason, "无法生成安装命令"));
     } finally {
       setBusy(false);
     }
@@ -1836,9 +1834,7 @@ function NodeSettings({
       await copyText(result.command);
       setError("重新安装命令已复制。");
     } catch (reason) {
-      setError(reason instanceof ApiError && reason.status === 400
-        ? "无法生成重新安装命令。请使用 HTTPS 访问 Panel，并确认反向代理传递了 X-Forwarded-Proto。"
-        : messageFor(reason, "无法生成重新安装命令"));
+      setError(messageFor(reason, "无法生成重新安装命令"));
     }
   };
   const update = async () => {
