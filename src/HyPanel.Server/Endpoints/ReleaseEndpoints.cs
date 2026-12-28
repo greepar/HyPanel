@@ -55,19 +55,18 @@ internal static class ReleaseEndpoints
     private static IResult GetPowerShellInstaller(ReleaseCatalog catalog) =>
         GetScript(catalog, "install.ps1", "text/plain");
 
-    private static IResult GetBootstrapInstaller(
+    private static async Task<IResult> GetBootstrapInstaller(
         string code,
         HttpResponse response,
-        InstallCodeService installCodes)
+        InstallCodeService installCodes,
+        SqliteServerRepository repository,
+        CancellationToken cancellationToken)
     {
-        if (!installCodes.TryConsume(code, out var entry))
-        {
-            return Results.NotFound();
-        }
-
         response.Headers.CacheControl = "no-store";
         response.Headers.Pragma = "no-cache";
         response.Headers["Referrer-Policy"] = "no-referrer";
+        var entry = await installCodes.LookupAsync(code, repository, cancellationToken);
+        if (entry is null) return Results.NotFound();
         var script = entry.Platform == "unix"
             ? BuildUnixBootstrap(entry.BaseUrl, entry.EnrollmentToken)
             : BuildPowerShellBootstrap(entry.BaseUrl, entry.EnrollmentToken);
@@ -120,9 +119,9 @@ internal static class ReleaseEndpoints
         }
 
         var installUrl = baseUrl + "/i/" + installCodes.Issue(
-            request.Platform, token.PlaintextToken, baseUrl, EnrollmentTokenLifetime);
+            request.Platform, token, baseUrl);
         var command = request.Platform == "unix"
-            ? $"curl -Ls {installUrl} | bash"
+            ? $"(bootstrap=$(curl -fsSL {ShellQuote(installUrl)}) && printf '%s\\n' \"$bootstrap\" | bash)"
             : $"irm {installUrl} | iex";
         return Results.Json(new InstallCommandResponse(command),
             ServerJsonSerializerContext.Default.InstallCommandResponse);
@@ -168,7 +167,8 @@ internal static class ReleaseEndpoints
         "set -eu\n" +
         $"export HYPANEL_PANEL_URL={ShellQuote(baseUrl)}\n" +
         $"export HYPANEL_ENROLLMENT_TOKEN={ShellQuote(token)}\n" +
-        $"curl -fsSL {ShellQuote(baseUrl + "/install.sh")} | sh\n";
+        $"installer=$(curl -fsSL {ShellQuote(baseUrl + "/install.sh")})\n" +
+        "printf '%s\\n' \"$installer\" | sh\n";
 
     internal const string AgentImage = "ghcr.io/greepar/hypanel-agent:latest";
 

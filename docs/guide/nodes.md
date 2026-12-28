@@ -7,10 +7,10 @@
 Linux / macOS 的安装命令形如：
 
 ```bash
-curl -fsSL https://panel.example.com/i/123456 | sh
+(bootstrap=$(curl -fsSL 'https://panel.example.com/i/123456') && printf '%s\n' "$bootstrap" | bash)
 ```
 
-- 六位数字码 15 分钟内有效，只能用一次；过期了在节点设置里重新生成即可。
+- 安装码在 15 分钟内可重复下载，注册成功后失效。过期或面板重启后，请在节点设置里重新生成。
 - 节点只需要能访问面板，不需要开放任何管理端口。只需放行代理服务本身用到的端口。
 - 程序安装在 `/opt/hypanel/agent/hypanel-agent`，数据在 `/var/lib/hypanel-agent`，以专用的非特权用户运行。
 

@@ -1235,6 +1235,33 @@ public sealed class SqliteServerRepositoryTests
     }
 
     [TestMethod]
+    public async Task InstallCodeAllowsRetriesUntilSuccessfulEnrollmentOrExpiry()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        var node = Guid.NewGuid();
+        var repository = fixture.Repository;
+        var ct = CancellationToken.None;
+        await repository.CreateNodeAsync(node, "node", ct);
+        var enrollment = new EnrollmentService(repository, fixture.Time);
+        var codes = new HyPanel.Server.Releases.InstallCodeService(fixture.Time);
+        var issue = await enrollment.IssueTokenAsync(node, TimeSpan.FromMinutes(15), ct);
+        var code = codes.Issue("unix", issue, "https://panel.example");
+        Assert.AreEqual(6, code.Length);
+        Assert.IsTrue(code.All(char.IsAsciiDigit));
+        var first = await codes.LookupAsync(code, repository, ct);
+        Assert.IsNotNull(first);
+        Assert.AreEqual(issue.PlaintextToken, first.EnrollmentToken);
+        Assert.AreEqual(first, await codes.LookupAsync(code, repository, ct));
+        var other = codes.Issue("powershell", await enrollment.IssueTokenAsync(node, TimeSpan.FromMinutes(15), ct),
+            "https://panel.example");
+        Assert.IsNotNull(await enrollment.EnrollAsync(first.EnrollmentToken, "1.0.0", "linux-x64", ct));
+        Assert.IsNull(await codes.LookupAsync(code, repository, ct));
+        Assert.IsNotNull(await codes.LookupAsync(other, repository, ct));
+        fixture.Time.Advance(TimeSpan.FromMinutes(15));
+        Assert.IsNull(await codes.LookupAsync(other, repository, ct));
+    }
+
+    [TestMethod]
     public async Task TryConsumeEnrollmentTokenAndCreateAgentAsync_ConsumesOnlyOnceAndNeverPersistsPlaintextSecrets()
     {
         await using var fixture = await TestDatabase.CreateAsync();

@@ -1334,7 +1334,7 @@ const withInstallOptions = (command: string, options: InstallOptions) => {
     options.nftables && "HYPANEL_INSTALL_NFT=1",
     !options.tuneNetwork && "HYPANEL_TUNE_NETWORK=0",
   ].filter(Boolean);
-  return env.length ? command.replace(/\| bash$/, `| ${env.join(" ")} bash`) : command;
+  return env.length ? command.replace(/\| bash(?=\)?$)/, `| ${env.join(" ")} bash`) : command;
 };
 
 function InstallModal({
@@ -1425,7 +1425,7 @@ function InstallModal({
         </p>
       )}
       <pre className="command-box">{busy ? "正在生成…" : command}</pre>
-      <Notice>命令只显示在这里；重新生成会签发新的 15 分钟一次性令牌。主机上线后此窗口会自动关闭。</Notice>
+      <Notice>命令在 15 分钟内可重试，注册成功后失效。面板重启后请重新生成命令。主机上线后此窗口会自动关闭。</Notice>
       <footer className="modal-actions">
         <button
           className="button button-secondary"
