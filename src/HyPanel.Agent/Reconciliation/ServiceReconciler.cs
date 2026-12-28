@@ -1,6 +1,5 @@
 using HyPanel.Agent.Networking;
 using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HyPanel.Agent.Backends;
 using HyPanel.Agent.Backends.Infrastructure;
@@ -723,7 +722,7 @@ public sealed class ServiceReconciler(
     private static BackendArtifact? FindArtifact(NodeDesiredState? state, ServiceDesiredState service) =>
         state?.BackendArtifacts?.SingleOrDefault(artifact =>
             artifact.BackendType == service.BackendType && artifact.Version == service.BackendVersion &&
-            artifact.Rid == RuntimeInformation.RuntimeIdentifier);
+            artifact.Rid == BuildInfo.RuntimeIdentifier);
 
     private static bool IsValidService(ServiceDesiredState service) => service.ServiceId != Guid.Empty &&
                                                                        IsSafeComponent(service.Name) &&

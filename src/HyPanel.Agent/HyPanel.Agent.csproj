@@ -27,11 +27,27 @@
 
   <Target Name="GenerateBuildInfo" BeforeTargets="CoreCompile">
     <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(GeneratedBuildInfo)'))" />
-    <WriteLinesToFile File="$(GeneratedBuildInfo)" Overwrite="true" Lines="namespace HyPanel.Agent%3B internal static class BuildInfo { public const string Version = &quot;$(AgentBuildVersion)&quot;%3B private const string PublishedRuntimeIdentifier = &quot;$(AgentRuntimeIdentifier)&quot;%3B public static string RuntimeIdentifier => string.IsNullOrEmpty(PublishedRuntimeIdentifier) ? System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier : PublishedRuntimeIdentifier%3B }" />
+    <WriteLinesToFile File="$(GeneratedBuildInfo)" Overwrite="true" Lines="namespace HyPanel.Agent%3B internal static class BuildInfo { public const string Version = &quot;$(AgentBuildVersion)&quot;%3B private const string PublishedRuntimeIdentifier = &quot;$(AgentRuntimeIdentifier)&quot;%3B public static string RuntimeIdentifier { get%3B } = AgentPlatform.Resolve(PublishedRuntimeIdentifier)%3B }" />
     <ItemGroup><Compile Include="$(GeneratedBuildInfo)" /></ItemGroup>
   </Target>
 
-  <ItemGroup>
+  <!-- Opt in with dotnet publish -c Release -r linux-musl-x64 -p:AgentStaticMusl=true
+       on Alpine with cmake, make, linux-headers, openssl-dev and openssl-libs-static. -->
+  <PropertyGroup Condition="'$(AgentStaticMusl)' == 'true'">
+    <DefineConstants>$(DefineConstants);AGENT_STATIC_MUSL</DefineConstants>
+    <StaticExecutable>true</StaticExecutable>
+    <StaticOpenSslLinking>true</StaticOpenSslLinking>
+  </PropertyGroup>
+  <Target Name="ValidateAgentStaticMusl" BeforeTargets="PrepareForBuild"
+          Condition="'$(AgentStaticMusl)' == 'true' and '$(RuntimeIdentifier)' != 'linux-musl-x64' and '$(RuntimeIdentifier)' != 'linux-musl-arm64'">
+    <Error Text="AgentStaticMusl requires linux-musl-x64 or linux-musl-arm64." />
+  </Target>
+
+  <ItemGroup Condition="'$(AgentStaticMusl)' == 'true'">
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="1048576" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AgentStaticMusl)' != 'true'">
     <!-- Moderate memory conservation. Allow up to 2 MiB of Gen 0 budget for bursts of sync and traffic data. -->
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
     <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="2097152" />

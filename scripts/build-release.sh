@@ -59,11 +59,19 @@ PUBLISHED_AT=$(date -u -r "$SOURCE_DATE_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null
 rm -rf "$OUTPUT_DIR"
 mkdir -p "$OUTPUT_DIR"
 
-# Guards against toolchain regressions that only show up on the target machine: a static musl binary cannot load
-# libssl (every HTTPS request fails), and a glibc binary built against a newer glibc will not start on older distros.
+# Guards against toolchain regressions that only show up on the target machine: a dynamic OpenSSL shim needs to load
+# libssl, and a glibc binary built against a newer glibc will not start on older distros.
 check_linux_binary() {
     rid=$1
     binary=$2
+    if [ "$3" = agent ] && [ "${STATIC_MUSL_AGENT:-false}" = true ]; then
+        if readelf -l -d "$binary" > "$publish_dir/elf.txt" && ! grep -Eq 'INTERP|NEEDED' "$publish_dir/elf.txt"; then
+            "$binary" --self-test | grep -F "$VERSION$(printf '\t')$rid" >/dev/null || exit 1
+            return
+        fi
+        printf '%s\n' "Expected a static Agent executable" >&2
+        exit 1
+    fi
     case "$rid" in
         linux-musl-*)
             "$PYTHON" - "$binary" <<'PY' || {
@@ -77,7 +85,7 @@ with open(sys.argv[1], "rb") as elf:
     types = [struct.unpack("<I", elf.read(phentsize)[:4])[0] for _ in range(phnum)]
 sys.exit(0 if 3 in types else 1)
 PY
-                printf '%s\n' "$binary must be dynamically linked against musl (a static binary cannot load libssl)" >&2
+                printf '%s\n' "$binary requires the musl loader for runtime OpenSSL loading" >&2
                 exit 1
             } ;;
         linux-*)
@@ -108,7 +116,11 @@ publish_and_package() {
     rm -rf "$publish_dir" "$package_dir"
     mkdir -p "$package_dir"
     # shellcheck disable=SC2086 # EXTRA_PUBLISH_ARGS is a list of arguments.
-    dotnet publish "$project" -c Release -r "$rid" --self-contained true -o "$publish_dir" $EXTRA_PUBLISH_ARGS \
+    agent_args=
+    if [ "$kind" = agent ] && [ "${STATIC_MUSL_AGENT:-false}" = true ]; then
+        agent_args=-p:AgentStaticMusl=true
+    fi
+    dotnet publish "$project" $agent_args -c Release -r "$rid" --self-contained true -o "$publish_dir" $EXTRA_PUBLISH_ARGS \
         -p:Version="$VERSION" -p:VersionPrefix="$ASSEMBLY_VERSION" \
         -p:FileVersion="$ASSEMBLY_VERSION.0" -p:InformationalVersion="$VERSION" \
         -p:IncludeSourceRevisionInInformationalVersion=false \
@@ -118,7 +130,7 @@ publish_and_package() {
         printf '%s\n' "missing published binary: $publish_dir/$binary_name" >&2
         exit 1
     }
-    check_linux_binary "$rid" "$publish_dir/$binary_name"
+    check_linux_binary "$rid" "$publish_dir/$binary_name" "$kind"
     cp -p "$publish_dir/$binary_name" "$package_dir/$packaged_name"
     # Single file: settings come from environment variables and SQLite is linked into the Server binary.
     if [ "$rid" = win-x64 ] || [ "$rid" = win-arm64 ]; then
@@ -157,7 +169,16 @@ publish_and_package_record() {
     record_asset "$rid" "$prefix-$VERSION-$rid.$ext"
 }
 
-for rid in $AGENT_RIDS; do publish_and_package_record src/HyPanel.Agent/HyPanel.Agent.csproj agent "$rid"; done
+for rid in $AGENT_RIDS; do
+    publish_and_package_record src/HyPanel.Agent/HyPanel.Agent.csproj agent "$rid"
+    if [ "${STATIC_MUSL_AGENT:-false}" = true ]; then
+        # Keep both names for existing installers and update manifests.
+        alias_rid=linux-${rid#linux-musl-}
+        alias_archive=hypanel-agent-$VERSION-$alias_rid.tar.gz
+        cp "$OUTPUT_DIR/hypanel-agent-$VERSION-$rid.tar.gz" "$OUTPUT_DIR/$alias_archive"
+        record_asset "$alias_rid" "$alias_archive"
+    fi
+done
 for rid in $SERVER_RIDS; do publish_and_package src/HyPanel.Server/HyPanel.Server.csproj server "$rid"; done
 
 if [ -f scripts/install.sh ]; then
@@ -173,6 +194,7 @@ else
     exit 1
 fi
 
+[ -s "$RELEASE_TSV" ] || [ -n "$SERVER_RIDS" ] || { echo 'No release targets' >&2; exit 1; }
 "$PYTHON" - "$OUTPUT_DIR" "$VERSION" "$PUBLISHED_AT" "$RELEASE_TSV" "${REQUIRE_ALL_AGENT_RIDS:-true}" <<'PY'
 import json, os, sys
 out, version, published_at, tsv, require_all = sys.argv[1:]
@@ -188,7 +210,7 @@ with open(tsv, encoding="utf-8") as source:
             raise SystemExit("missing Agent archive: " + name)
         seen.add(rid)
         assets.append({"rid": rid, "fileName": name, "sha256": sha256, "size": int(size)})
-if not assets or (require_all == "true" and seen != frozen):
+if require_all == "true" and seen != frozen:
     raise SystemExit("Agent manifest must contain all 8 frozen RIDs")
 assets.sort(key=lambda item: item["rid"])
 with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as target:

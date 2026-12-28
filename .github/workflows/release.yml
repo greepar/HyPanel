@@ -93,7 +93,10 @@ jobs:
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
           MAX_GLIBC: '2.35'
           REQUIRE_ALL_AGENT_RIDS: 'false'
-        run: sh scripts/build-release.sh "$RELEASE_VERSION" release-output
+        run: |
+          # The Alpine job supplies both Linux Agent archive names for its architecture.
+          if [[ "$AGENT_RIDS" == linux-* ]]; then export AGENT_RIDS=""; fi
+          sh scripts/build-release.sh "$RELEASE_VERSION" release-output
       - name: Build release artifacts in ${{ matrix.image }}
         if: matrix.image != ''
         shell: bash
@@ -109,8 +112,8 @@ jobs:
             -e AGENT_RIDS -e SERVER_RIDS -e EXTRA_PUBLISH_ARGS -e RELEASE_VERSION -e SOURCE_DATE_EPOCH \
             -e REQUIRE_ALL_AGENT_RIDS=false -e DOTNET_CLI_TELEMETRY_OPTOUT=1 -e DOTNET_NOLOGO=1 \
             "$IMAGE" sh -euc '
-              apk add --no-cache python3 make curl xz linux-headers >/dev/null
-              sh scripts/build-release.sh "$RELEASE_VERSION" release-output
+              apk add --no-cache python3 make curl xz linux-headers cmake openssl-dev openssl-libs-static binutils >/dev/null
+              STATIC_MUSL_AGENT=true sh scripts/build-release.sh "$RELEASE_VERSION" release-output
             '
       - uses: actions/upload-artifact@v4
         with:

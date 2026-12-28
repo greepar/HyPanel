@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HyPanel.Shared.Contracts;
 
@@ -22,7 +21,7 @@ public sealed class BackendBinaryManager(
     private readonly Dictionary<string, Verification> verified = new(StringComparer.Ordinal);
     private sealed record Verification(string Sha256, DateTime LastWriteUtc, long Timestamp);
 
-    public string CurrentRid => RuntimeInformation.RuntimeIdentifier;
+    public string CurrentRid => BuildInfo.RuntimeIdentifier;
 
     /// <summary>
     /// Deletes backend binaries the applied desired state no longer references (older versions after an update, the
