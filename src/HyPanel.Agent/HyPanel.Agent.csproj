@@ -44,6 +44,8 @@
   </Target>
 
   <ItemGroup Condition="'$(AgentStaticMusl)' == 'true'">
+    <!-- A static musl process cannot dlopen libc when stopping children or re-executing itself. -->
+    <DirectPInvoke Include="libc" />
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
     <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="1048576" />
   </ItemGroup>
