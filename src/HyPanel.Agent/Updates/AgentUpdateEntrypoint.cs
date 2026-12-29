@@ -10,7 +10,24 @@ internal static class AgentUpdateEntrypoint
     {
         if (args is ["--self-test"])
         {
-            Console.Out.WriteLine($"{BuildInfo.Version}\t{BuildInfo.RuntimeIdentifier}");
+            var rid = BuildInfo.RuntimeIdentifier;
+            // Old updaters require the staged binary to echo the exact RID of their pending offer.
+            if (OperatingSystem.IsLinux() && Environment.ProcessPath is { } path &&
+                path.EndsWith(".staged", StringComparison.Ordinal))
+            {
+                var directory = Environment.GetEnvironmentVariable("HYPANEL_DATA_DIR") ?? "/var/lib/hypanel-agent";
+                var file = Path.Combine(directory, AgentUpdateStateStore.FileName);
+                if (File.Exists(file))
+                {
+                    var offer = JsonSerializer.Deserialize(File.ReadAllBytes(file),
+                        AgentSyncJsonSerializerContext.Default.AgentUpdateLocalState);
+                    if (offer is not null && offer.TargetVersion == BuildInfo.Version &&
+                        AgentPlatform.Canonical(offer.Rid) == rid &&
+                        AgentUpdater.StagedExecutablePath(offer.InstallPath) == path)
+                        rid = offer.Rid;
+                }
+            }
+            Console.Out.WriteLine($"{BuildInfo.Version}\t{rid}");
             result = Task.FromResult(string.IsNullOrWhiteSpace(BuildInfo.Version)
                                      || string.IsNullOrWhiteSpace(BuildInfo.RuntimeIdentifier) ? 1 : 0);
             return true;

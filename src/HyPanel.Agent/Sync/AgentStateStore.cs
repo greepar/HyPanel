@@ -24,6 +24,13 @@ public sealed class AgentStateStore(AgentEnrollmentOptions options)
                 ?? throw new JsonException("The Agent state file is empty.");
             if (state.AppliedRevision < 0 || state.DesiredState is { Revision: < 0 })
                 throw new InvalidDataException("The Agent state file is invalid.");
+            // Restore cached backends before the first sync after a Linux platform migration.
+            if (state.DesiredState is { BackendArtifacts: { } artifacts } desired &&
+                artifacts.Any(a => AgentPlatform.ForCachedRid(a.Rid) != a.Rid))
+                return state with { DesiredState = desired with
+                {
+                    BackendArtifacts = [.. artifacts.Select(a => a with { Rid = AgentPlatform.ForCachedRid(a.Rid) })]
+                } };
             return state;
         }
         catch (Exception exception) when (exception is JsonException or InvalidDataException)

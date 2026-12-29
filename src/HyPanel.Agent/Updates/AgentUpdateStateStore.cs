@@ -48,7 +48,7 @@ public sealed class AgentUpdateStateStore(AgentEnrollmentOptions options)
     public async Task<AgentUpdateReport?> GetReportAsync(CancellationToken cancellationToken)
     {
         var state = await LoadAsync(cancellationToken);
-        return state is null ? null : new AgentUpdateReport(state.UpdateId, state.Status, state.TargetVersion, state.Rid,
+        return state is null ? null : new AgentUpdateReport(state.UpdateId, state.Status, state.TargetVersion, AgentPlatform.ForCachedRid(state.Rid),
             state.StartedAt, state.PreviousVersion, state.LastError);
     }
 }

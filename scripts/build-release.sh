@@ -66,7 +66,17 @@ check_linux_binary() {
     binary=$2
     if [ "$3" = agent ] && [ "${STATIC_MUSL_AGENT:-false}" = true ]; then
         if readelf -l -d "$binary" > "$publish_dir/elf.txt" && ! grep -Eq 'INTERP|NEEDED' "$publish_dir/elf.txt"; then
-            "$binary" --self-test | grep -F "$VERSION$(printf '\t')$rid" >/dev/null || exit 1
+            "$binary" --self-test | grep -Fx "$VERSION$(printf '\t')linux-${rid#linux-musl-}" >/dev/null || exit 1
+            # A pre-migration updater checks the staged executable against its legacy RID.
+            (
+                probe=$(mktemp -d)
+                trap 'rm -rf "$probe"' EXIT
+                cp "$binary" "$probe/hypanel-agent.staged"
+                printf '{"targetVersion":"%s","rid":"%s","installPath":"%s/hypanel-agent"}\n' \
+                    "$VERSION" "$rid" "$probe" > "$probe/agent-update-state.json"
+                HYPANEL_DATA_DIR="$probe" "$probe/hypanel-agent.staged" --self-test |
+                    grep -Fx "$VERSION$(printf '\t')$rid" >/dev/null
+            ) || exit 1
             return
         fi
         printf '%s\n' "Expected a static Agent executable" >&2

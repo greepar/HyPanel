@@ -51,8 +51,8 @@ download_agent() {
     esac
     case "$panel" in *'?'*|*'#'*|*' '*|*'@'*|*'"'*|*\\*) fail "HYPANEL_PANEL_URL contains unsafe characters" ;; esac
     case "$(uname -m)" in
-        x86_64|amd64) rid=linux-musl-x64 ;;
-        aarch64|arm64) rid=linux-musl-arm64 ;;
+        x86_64|amd64) rid=linux-x64 ;;
+        aarch64|arm64) rid=linux-arm64 ;;
         *) fail "unsupported architecture: $(uname -m)" ;;
     esac
 

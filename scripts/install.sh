@@ -173,22 +173,12 @@ esac
 IS_OPENWRT=0
 [ -f /etc/openwrt_release ] && IS_OPENWRT=1
 case "$OS" in
-    Linux)
-        LIBC=linux
-        if [ "$IS_OPENWRT" = 1 ]; then
-            LIBC=linux-musl
-        elif [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ] || ls /lib/ld-musl-* >/dev/null 2>&1; then
-            LIBC=linux-musl
-        elif command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -i musl >/dev/null 2>&1; then
-            LIBC=linux-musl
-        fi
-        RID="$LIBC-$ARCH"
-        ;;
+    Linux) RID="linux-$ARCH" ;;
     Darwin) RID="osx-$ARCH" ;;
     *) fail "unsupported operating system: $OS" ;;
 esac
 case "$RID" in
-    linux-x64|linux-arm64|linux-musl-x64|linux-musl-arm64|osx-x64|osx-arm64) ;;
+    linux-x64|linux-arm64|osx-x64|osx-arm64) ;;
     *) fail "unsupported runtime identifier: $RID" ;;
 esac
 

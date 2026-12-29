@@ -17,6 +17,17 @@ public sealed class AgentUpdaterTests
     private string directory = null!;
 
     [TestMethod]
+    [DataRow("linux-musl-x64", "linux-x64")]
+    [DataRow("linux-musl-arm64", "linux-arm64")]
+    [DataRow("linux-x64", "linux-x64")]
+    [DataRow("win-arm64", "win-arm64")]
+    [DataRow("linux-musl-unknown", "linux-musl-unknown")]
+    public void CanonicalPlatform_PreservesArchitectureAndUnknownPlatforms(string rid, string expected)
+    {
+        Assert.AreEqual(expected, AgentPlatform.Canonical(rid));
+    }
+
+    [TestMethod]
     public void SafeError_ReportsActionableCodeForEachFailureStage()
     {
         Assert.AreEqual("install_dir_not_writable",
